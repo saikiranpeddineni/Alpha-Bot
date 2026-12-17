@@ -274,12 +274,34 @@ class SignalPipeline:
                 continue
 
             # 2. Directional allowance
-            if sig.action == SignalAction.ENTER_LONG and not posture.allow_long:
+            # =============================================================================
+            # [MODIFIED 2026-12-17]: Invert RegimeMatrix Directional Polarity for INVERSE_ETFS
+            # ORIGINAL INTENT: RegimeMatrix enforced posture.allow_long/allow_short on raw order
+            #   side. Long INVERSE_ETFS (SOXS, SQQQ, etc.) are synthetic market shorts (already
+            #   blocked in TREND_UP at line 162), so raw allow_long=False in TRENDING_BEARISH
+            #   also blocked inverse ETF longs, making them untradable in ANY trending regime.
+            # REASON FOR CHANGE: Map ENTER_LONG on INVERSE_ETFS to posture.allow_short (and
+            #   ENTER_SHORT to posture.allow_long) so SOXS/SQQQ longs execute in bearish trends
+            #   and remain blocked in bullish trends. Also fixes test_july29_soxs_native_geometry_fixture.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if sig.action == SignalAction.ENTER_LONG and not posture.allow_long:
+            #     rejected.append((sig, f"RegimeMatrix: long entries suppressed under {posture.regime_label.value} ({posture.rationale})"))
+            #     continue
+            # if sig.action == SignalAction.ENTER_SHORT and not posture.allow_short:
+            #     rejected.append((sig, f"RegimeMatrix: short entries suppressed under {posture.regime_label.value} ({posture.rationale})"))
+            #     continue
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_inverse_etf = symbol.upper() in INVERSE_ETFS
+            if sig.action == SignalAction.ENTER_LONG and not (posture.allow_short if is_inverse_etf else posture.allow_long):
                 rejected.append((sig, f"RegimeMatrix: long entries suppressed under {posture.regime_label.value} ({posture.rationale})"))
                 continue
-            if sig.action == SignalAction.ENTER_SHORT and not posture.allow_short:
+            if sig.action == SignalAction.ENTER_SHORT and not (posture.allow_long if is_inverse_etf else posture.allow_short):
                 rejected.append((sig, f"RegimeMatrix: short entries suppressed under {posture.regime_label.value} ({posture.rationale})"))
                 continue
+            # =============================================================================
 
             # 3. Strategy eligibility under LOW_VOLATILITY (mean-reversion blocked)
             if posture.regime_label == UnifiedRegimeLabel.LOW_VOLATILITY:

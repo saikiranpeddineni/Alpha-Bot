@@ -135,9 +135,26 @@ def test_location_veto_independent_of_chase_veto_flag():
     df = _bars(closes)
     vwap = float(df["close"].iloc[-1]) + 10 * float(df["atr14"].iloc[-1])
     df["vwap"] = vwap  # price ~10 ATR BELOW vwap -> short entry is exhausted-location
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Use Regime.RANGE so RegimeMatrix Allows Short Entry
+    # ORIGINAL INTENT: Passed Regime.TREND_UP with ENTER_SHORT to verify the VWAP
+    #   location veto stays independent of enable_entry_chase_veto.
+    # REASON FOR CHANGE: RegimeMatrix (2026-11-11) suppresses counter-trend shorts
+    #   under TRENDING_BULLISH before the location veto is evaluated. Regime.RANGE
+    #   allows short entries (3.0 ATR stretch limit) so the test genuinely checks
+    #   the independent "location exhausted" guard.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # accepted, rejected = _pipeline(enable_entry_chase_veto=False).process(
+    #     "AAPL", df, [_sig(SignalAction.ENTER_SHORT)], Regime.TREND_UP,
+    #     features=_features(df))
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     accepted, rejected = _pipeline(enable_entry_chase_veto=False).process(
-        "AAPL", df, [_sig(SignalAction.ENTER_SHORT)], Regime.TREND_UP,
+        "AAPL", df, [_sig(SignalAction.ENTER_SHORT)], Regime.RANGE,
         features=_features(df))
+    # =============================================================================
     reasons = " | ".join(r for _, r in rejected)
     assert "location exhausted" in reasons
 

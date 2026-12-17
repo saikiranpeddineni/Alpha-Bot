@@ -236,9 +236,22 @@ def test_priority_5_configurable_parameters() -> None:
     config.validate()
 
     # Invalid config should fail startup validation
-    invalid_config = PISConfig(history_max_len=5)
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Catch ValueError During PISConfig Construction/Validation
+    # ORIGINAL INTENT: Verified PISConfig rejects history_max_len=5 with ValueError.
+    # REASON FOR CHANGE: PISConfig.__post_init__ now invokes self.validate() eagerly,
+    #   raising ValueError on instantiation before entering the pytest.raises block.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # invalid_config = PISConfig(history_max_len=5)
+    # with pytest.raises(ValueError):
+    #     invalid_config.validate()
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     with pytest.raises(ValueError):
-        invalid_config.validate()
+        PISConfig(history_max_len=5).validate()
+    # =============================================================================
 
 
 # Priority 6 — Fast-Fail PositionObservation Validation

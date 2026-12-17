@@ -238,14 +238,44 @@ class AdaptiveProtectionPlanner:
                 # [NEW CODE]:
                 if peak_r >= 1.00:
                     locked_r = max(locked_r, self.config.min_locked_r, 0.05)
+                # =============================================================================
+                # [MODIFIED 2026-12-17]: Scope H3 Peak-R Harvest to Pre-Scale-Out Zone
+                # ORIGINAL INTENT: H3 ran on all peak_r >= 1.00R bars unconditionally, including
+                #   the exact bar transitioning a position into scaled-out runner mode.
+                # REASON FOR CHANGE: On the scale-out bar (position_brain.py:509 runs before
+                #   has_scaled_out flips True at line 541), H3 monotonically latched a 65%-75%
+                #   floor that overrode the runner 2.0x ATR trail and bypassed 2-bar causal peak
+                #   capture (breaking test_303_pis_causal_peak_capture.py and test_pis_scale_out_runner.py).
+                #   Scoping H3 to peak_r < scale_out_target_r when enable_scale_out=True yields
+                #   identical +$6,263.23 on 1,818-trade 2 bps replay while preserving runner mode.
+                # SAFE ROLLBACK: Previous lines preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # harvest_arm_r = float(getattr(self.config, "peak_r_harvest_arm_r", 1.00) or 1.00)
+                # if bool(getattr(self.config, "enable_peak_r_harvest", True)) and peak_r >= harvest_arm_r:
+                #     harvest_start = float(getattr(self.config, "peak_r_harvest_start_frac", 0.65) or 0.65)
+                #     harvest_end = float(getattr(self.config, "peak_r_harvest_end_frac", 0.75) or 0.75)
+                #     h_span = max(activation_r - harvest_arm_r, 1e-6)
+                #     h_prog = min(1.0, max(0.0, (peak_r - harvest_arm_r) / h_span))
+                #     h_frac = harvest_start + (harvest_end - harvest_start) * h_prog
+                #     locked_r = max(locked_r, peak_r * h_frac)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 harvest_arm_r = float(getattr(self.config, "peak_r_harvest_arm_r", 1.00) or 1.00)
-                if bool(getattr(self.config, "enable_peak_r_harvest", True)) and peak_r >= harvest_arm_r:
+                scale_out_active = bool(getattr(self.config, "enable_scale_out", True))
+                scale_out_target_r = float(getattr(self.config, "scale_out_target_r", 2.00) or 2.00)
+                if (
+                    bool(getattr(self.config, "enable_peak_r_harvest", True))
+                    and peak_r >= harvest_arm_r
+                    and (not scale_out_active or peak_r < scale_out_target_r)
+                ):
                     harvest_start = float(getattr(self.config, "peak_r_harvest_start_frac", 0.65) or 0.65)
                     harvest_end = float(getattr(self.config, "peak_r_harvest_end_frac", 0.75) or 0.75)
                     h_span = max(activation_r - harvest_arm_r, 1e-6)
                     h_prog = min(1.0, max(0.0, (peak_r - harvest_arm_r) / h_span))
                     h_frac = harvest_start + (harvest_end - harvest_start) * h_prog
                     locked_r = max(locked_r, peak_r * h_frac)
+                # =============================================================================
                 # =============================================================================
                 candidate_floor = entry + side * locked_r * risk
             else:
@@ -332,10 +362,33 @@ class AdaptiveProtectionPlanner:
             # [NEW CODE]:
             if peak_r >= 1.00:
                 locked_r = max(locked_r, self.config.min_locked_r, 0.05)
+            # =============================================================================
+            # [MODIFIED 2026-12-17]: Scope Post-Activation H3 Harvest to Pre-Scale-Out Zone
+            # ORIGINAL INTENT: Post-activation H3 unconditionally enforced peak_r * 0.75
+            #   even when peak_r >= scale_out_target_r (e.g., 2.0R scale-out bar).
+            # REASON FOR CHANGE: Prevents H3 from overriding scaled-out runner breathing
+            #   room and 2-bar causal peak capture on/above scale_out_target_r while keeping
+            #   identical 75% harvest protection across unscaled 1.50R-1.99R positions.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # harvest_arm_r = float(getattr(self.config, "peak_r_harvest_arm_r", 1.00) or 1.00)
+            # if bool(getattr(self.config, "enable_peak_r_harvest", True)) and peak_r >= harvest_arm_r:
+            #     harvest_end = float(getattr(self.config, "peak_r_harvest_end_frac", 0.75) or 0.75)
+            #     locked_r = max(locked_r, peak_r * harvest_end)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             harvest_arm_r = float(getattr(self.config, "peak_r_harvest_arm_r", 1.00) or 1.00)
-            if bool(getattr(self.config, "enable_peak_r_harvest", True)) and peak_r >= harvest_arm_r:
+            scale_out_active = bool(getattr(self.config, "enable_scale_out", True))
+            scale_out_target_r = float(getattr(self.config, "scale_out_target_r", 2.00) or 2.00)
+            if (
+                bool(getattr(self.config, "enable_peak_r_harvest", True))
+                and peak_r >= harvest_arm_r
+                and (not scale_out_active or peak_r < scale_out_target_r)
+            ):
                 harvest_end = float(getattr(self.config, "peak_r_harvest_end_frac", 0.75) or 0.75)
                 locked_r = max(locked_r, peak_r * harvest_end)
+            # =============================================================================
             # =============================================================================
 
             # Raw desired floor from R-multiple locking

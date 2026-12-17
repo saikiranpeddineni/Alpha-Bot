@@ -96,17 +96,46 @@ async def test_market_scanner_stage1_rejects_phantom_print_with_session_liquidit
     # 10:45 AM ET (during regular session, 75 minutes after open)
     now_et = datetime(2026, 10, 29, 14, 45, tzinfo=UTC)
 
-    # AXG 15 days of bars: prior days at $0.028, today at $4.15 with only 151 shares
+    # AXG 15 days of bars: prior days at $0.028, today with only 151 shares (phantom print)
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Wire multi_history Mock & Price >= $5.00 to Test LIQUIDITY_FILTER
+    # ORIGINAL INTENT: Verified MarketScanner Stage 1 rejects a 151-share phantom print
+    #   via LIQUIDITY_FILTER using a $4.15 today bar and dm.history mock.
+    # REASON FOR CHANGE: Scanner Stage 1 now calls dm.multi_history (batch fetch) before
+    #   falling back to dm.history, and enforces the intentional 2026-11-12 $5.00 minimum
+    #   price floor (PRICE_FILTER) ahead of LIQUIDITY_FILTER. Using $5.15 with 151 shares
+    #   ($777.65 < $2,500 session DV floor, < 500 shares) and mocking multi_history keeps
+    #   the production $5.00 floor intact while genuinely exercising LIQUIDITY_FILTER.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # idx = pd.date_range(end=now_et, periods=15, freq="D", tz="UTC")
+    # closes = np.array([0.028] * 14 + [4.15])
+    # opens = np.array([0.028] * 14 + [4.15])
+    # vols = np.array([50_000.0] * 14 + [151.0])
+    #
+    # axg_df = pd.DataFrame({
+    #     "open": opens, "high": closes + 0.01, "low": closes - 0.01, "close": closes, "volume": vols
+    # }, index=idx)
+    #
+    # dm.history = AsyncMock(return_value=axg_df)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     idx = pd.date_range(end=now_et, periods=15, freq="D", tz="UTC")
-    closes = np.array([0.028] * 14 + [4.15])
-    opens = np.array([0.028] * 14 + [4.15])
+    closes = np.array([0.028] * 14 + [5.15])
+    opens = np.array([0.028] * 14 + [5.15])
     vols = np.array([50_000.0] * 14 + [151.0])
 
     axg_df = pd.DataFrame({
         "open": opens, "high": closes + 0.01, "low": closes - 0.01, "close": closes, "volume": vols
     }, index=idx)
 
+    async def _mock_multi_history(symbols, timeframe, start, end, prefer_cache=True):
+        return {"AXG": axg_df} if timeframe == "1Day" else {}
+
+    dm.multi_history = AsyncMock(side_effect=_mock_multi_history)
     dm.history = AsyncMock(return_value=axg_df)
+    # =============================================================================
     dm.provider = SimpleNamespace(__class__=SimpleNamespace(__name__="AlpacaDataProvider"))
 
     cfg = RiskConfig(min_price=0.50, min_avg_dollar_volume=250.0)

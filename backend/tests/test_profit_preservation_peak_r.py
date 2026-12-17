@@ -69,7 +69,19 @@ def test_default_pis_config_disables_destructive_dollar_lock_and_enables_peak_r_
     assert cfg.peak_r_harvest_arm_r == pytest.approx(1.00)
     assert cfg.peak_r_harvest_start_frac == pytest.approx(0.65)
     assert cfg.peak_r_harvest_end_frac == pytest.approx(0.75)
-    assert cfg.giveback_pct_runner == pytest.approx(0.25)
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Align Default giveback_pct_runner Expectation to 0.30
+    # ORIGINAL INTENT: Asserted giveback_pct_runner == 0.25 from 7e35290.
+    # REASON FOR CHANGE: 0.25 collapsed 2-bar causal peak capture at 2.0R into a 1-bar
+    #   floor breach (breaking test_303_pis_causal_peak_capture.py). Calibrated to 0.30.
+    # SAFE ROLLBACK: Previous line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert cfg.giveback_pct_runner == pytest.approx(0.25)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    assert cfg.giveback_pct_runner == pytest.approx(0.30)
+    # =============================================================================
     # Existing contracts remain untouched
     assert cfg.breakeven_trigger_r == pytest.approx(0.80)
     assert cfg.progressive_lock_trail_atr_mult >= 1.50
@@ -201,3 +213,91 @@ def test_portfolio_tracker_persists_peak_r_on_closed_trades():
     # risk = $2.00/sh, mfe = $3.50/sh -> peak_r = 1.75R
     assert trade.peak_r == pytest.approx(1.75)
     assert trade.r_multiple == pytest.approx(1.0)
+
+
+def test_h3_peak_r_harvest_skips_scale_out_runner_threshold():
+    """H3 protects unscaled 1.00R-1.99R positions without overriding >= scale_out_target_r runners."""
+    cfg = PISConfig(enable_scale_out=True, scale_out_target_r=1.0, giveback_pct_runner=0.30)
+    prot = AdaptiveProtectionPlanner(cfg)
+    health = TradeHealth(trend_score=0.8, momentum_score=0.8, volatility_score=0.8, volume_score=0.8, overall=0.80)
+    obs = _make_obs("AAPL", 1.0, 100.0, 100.0, 105.0, 95.0, r_mult=1.00, atr=2.0)
+    floor_at_scale_out = prot.compute_protection_floor(obs, peak_r=1.00, health=health)
+    # Without H3 override, progressive lock at 1.00R stays well below 0.65R (103.25)
+    assert floor_at_scale_out < 103.25
+
+    cfg_no_scale = PISConfig(enable_scale_out=False, scale_out_target_r=1.0, giveback_pct_runner=0.30)
+    floor_no_scale = AdaptiveProtectionPlanner(cfg_no_scale).compute_protection_floor(obs, peak_r=1.00, health=health)
+    assert floor_no_scale >= 103.25 - 1e-4
+
+
+def test_inverse_etf_regime_matrix_polarity_allows_trend_down_long_and_blocks_trend_up_long():
+    """INVERSE_ETFS map ENTER_LONG to posture.allow_short and ENTER_SHORT to posture.allow_long."""
+    from app.core.domain import Signal, SignalAction
+    from app.strategies.pipeline import SignalPipeline
+
+    idx = pd.date_range("2026-12-16 14:30", periods=60, freq="min", tz=UTC)
+    closes = np.linspace(50.0, 51.0, 60)
+    df = pd.DataFrame(
+        {
+            "open": closes - 0.05,
+            "high": closes + 0.1,
+            "low": closes - 0.1,
+            "close": closes,
+            "volume": np.full(60, 50_000.0),
+            "atr14": np.full(60, 0.5),
+            "vwap": closes - 0.1,
+            "ema20": closes - 0.05,
+            "ema50": closes - 0.15,
+            "rsi14": np.full(60, 55.0),
+            "adx14": np.full(60, 25.0),
+            "vol_z": np.full(60, 1.5),
+        },
+        index=idx,
+    )
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Pass Required model Argument to SignalPipeline
+    # ORIGINAL INTENT: Verified INVERSE_ETFS + RegimeMatrix polarity in SignalPipeline.
+    # REASON FOR CHANGE: SignalPipeline.__init__ requires model=SignalModel(...).
+    # SAFE ROLLBACK: Previous line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # pipe = SignalPipeline()
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    from app.ai.model import SignalModel
+    from app.config import MODELS_DIR, get_settings
+    _settings = get_settings()
+    pipe = SignalPipeline(model=SignalModel(models_dir=MODELS_DIR), risk_config=_settings.risk_config(), settings=_settings)
+    # =============================================================================
+    long_sig = Signal(
+        symbol="SOXS",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.80,
+        strategy="test",
+        reason="inverse long polarity test",
+        price=51.0,
+        stop_loss=50.0,
+        take_profit=53.0,
+    )
+    short_sig = Signal(
+        symbol="SOXS",
+        action=SignalAction.ENTER_SHORT,
+        confidence=0.80,
+        strategy="test",
+        reason="inverse short polarity test",
+        price=51.0,
+        stop_loss=52.0,
+        take_profit=49.0,
+    )
+
+    _, rej_down_long = pipe.process("SOXS", df, [long_sig], Regime.TREND_DOWN)
+    assert not any("RegimeMatrix:" in r for _, r in rej_down_long)
+
+    _, rej_up_long = pipe.process("SOXS", df, [long_sig], Regime.TREND_UP)
+    assert any("Inverse ETF long prohibited" in r or "RegimeMatrix:" in r for _, r in rej_up_long)
+
+    _, rej_up_short = pipe.process("SOXS", df, [short_sig], Regime.TREND_UP)
+    assert not any("RegimeMatrix:" in r for _, r in rej_up_short)
+
+    _, rej_down_short = pipe.process("SOXS", df, [short_sig], Regime.TREND_DOWN)
+    assert any("RegimeMatrix: short entries suppressed" in r for _, r in rej_down_short)

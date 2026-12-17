@@ -9,6 +9,8 @@ Verifies:
 """
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
 from app.config import RiskConfig
@@ -164,7 +166,22 @@ def test_warmup_reduced_blocks_unmodeled_penny_stock():
     )
 
     # Short dataframe with 10 bars (triggers is_warmup_reduced)
-    df = make_bars(10, price=2.50)
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Start 10-Bar Fixture at 09:50 ET (Post-09:45 Cold-Start Guard)
+    # ORIGINAL INTENT: make_bars(10, price=2.50) tested the is_warmup_reduced sub-$5
+    #   NO_MODEL rejection gate (pipeline.py:893).
+    # REASON FOR CHANGE: make_bars defaults to 09:30 ET (14:30 UTC), so 10 bars now
+    #   hit the 2026-11-11 cold-start guard (< 09:45 ET & < 15 intraday bars) before
+    #   reaching the warmup_reduced penny-stock check. Anchoring at 09:50 ET (14:50 UTC)
+    #   keeps len(df)==10 (is_warmup_reduced=True) while testing the intended gate.
+    # SAFE ROLLBACK: Previous line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # df = make_bars(10, price=2.50)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    df = make_bars(10, start=datetime(2026, 1, 6, 14, 50, tzinfo=UTC), price=2.50)
+    # =============================================================================
 
     accepted, rejected = pipeline.process(
         symbol="PENY",

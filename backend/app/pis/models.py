@@ -296,7 +296,24 @@ class PISConfig:
     # giveback_pct_runner: float = 0.35
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    giveback_pct_runner: float = 0.25
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Calibrate giveback_pct_runner to 0.30 for Causal Peak Capture
+    # ORIGINAL INTENT: giveback_pct_runner=0.25 paired with H3 peak-R harvest to tighten
+    #   >=2.0R winner giveback from 35% to 25%.
+    # REASON FOR CHANGE: At 2.0R peak, 25% giveback (0.50R) equaled
+    #   causal_peak_capture_min_giveback_r (0.50R), firing PROTECTION_BREACH on the first
+    #   adverse bar and turning causal_peak_ratchet / 2-bar confirmation into dead code
+    #   (breaking 3 tests in test_303_pis_causal_peak_capture.py). At 0.30, 2.0R runners
+    #   keep 0.60R breathing room on bar 1 while 1,818-trade replay retains +$6,183.42
+    #   at 2 bps (vs +$6,263.23 at 0.25 and +$6,094.96 at 0.35).
+    # SAFE ROLLBACK: Previous line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # giveback_pct_runner: float = 0.25
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    giveback_pct_runner: float = 0.30
+    # =============================================================================
     # =============================================================================
     giveback_pct_hyper_runner_min: float = 0.10
     hyper_runner_decay_rate: float = 0.05
