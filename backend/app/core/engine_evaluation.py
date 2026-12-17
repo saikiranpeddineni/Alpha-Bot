@@ -720,6 +720,24 @@ class TradingEngineEvaluationMixin:
 
                         applog.info("engine", f"{symbol}: PIS Unified Exit triggered: {pis_order.reason} (qty={pis_order.qty})")
 
+                        # =============================================================================
+                        # [MODIFIED 2026-12-17]: Pass Explicit full_exit Intent on PIS Exit (RC-3)
+                        # ORIGINAL INTENT: Passed qty and reason only; AlpacaBroker inferred full
+                        #   liquidation from the "Exit" substring inside "PIS Exit Reason: ...".
+                        # REASON FOR CHANGE: Pass full_exit=not bool(is_partial) so PARTIAL_EXIT
+                        #   trims only the requested qty while FULL_EXIT liquidates 100%.
+                        # SAFE ROLLBACK: Previous call preserved below as comments.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # close_accepted = await self._close_position_guarded(
+                        #     symbol,
+                        #     reason=pis_order.reason,
+                        #     qty=pis_order.qty,
+                        #     strategy=getattr(pis_order, "strategy", None),
+                        # )
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        explicit_is_partial = bool(is_partial) or bool(getattr(pis_order, "is_partial", False))
                         close_accepted = await self._close_position_guarded(
 
                             symbol,
@@ -730,7 +748,10 @@ class TradingEngineEvaluationMixin:
 
                             strategy=getattr(pis_order, "strategy", None),
 
+                            full_exit=not explicit_is_partial,
+
                         )
+                        # =============================================================================
 
                     except Exception as e:
 
@@ -1551,7 +1572,14 @@ class TradingEngineEvaluationMixin:
                     # await self._close_position_guarded(symbol, reason=sig.reason, qty=abs(position.qty))
                     # -----------------------------------------------------------------------------
                     # [NEW CODE]:
-                    await self._close_position_guarded(symbol, reason=sig.reason, qty=None)
+                    # =============================================================================
+                    # [MODIFIED 2026-12-17]: Explicit full_exit=True on SignalAction.EXIT
+                    # SAFE ROLLBACK: Previous line preserved below as comment.
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # await self._close_position_guarded(symbol, reason=sig.reason, qty=None)
+                    # [NEW CODE]:
+                    await self._close_position_guarded(symbol, reason=sig.reason, qty=None, full_exit=True)
+                    # =============================================================================
                     # =============================================================================
 
                 return []
@@ -1564,7 +1592,19 @@ class TradingEngineEvaluationMixin:
 
                     applog.info("engine", f"{symbol}: Executing strategy 50% SCALE_OUT_HALF ({sig.strategy}: {sig.reason}, qty={scale_qty})")
 
-                    await self._close_position_guarded(symbol, reason=sig.reason, qty=scale_qty)
+                    # =============================================================================
+                    # [MODIFIED 2026-12-17]: Explicit full_exit=False on SCALE_OUT_HALF (RC-3)
+                    # ORIGINAL INTENT: Passed qty=scale_qty without full_exit=False, exposing
+                    #   reasons containing "exit"/"stop" to full-liquidation keyword escalation.
+                    # REASON FOR CHANGE: Ensure 50% scale-outs execute exact partial qty.
+                    # SAFE ROLLBACK: Previous line preserved below as comment.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # await self._close_position_guarded(symbol, reason=sig.reason, qty=scale_qty)
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    await self._close_position_guarded(symbol, reason=sig.reason, qty=scale_qty, full_exit=False)
+                    # =============================================================================
 
                 return []
 

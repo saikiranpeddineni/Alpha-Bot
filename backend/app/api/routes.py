@@ -708,7 +708,26 @@ async def run_profit_validation_suite(body: ValidationBody, request: Request) ->
 async def run_scanner(request: Request) -> dict:
     try:
         engine = _engine(request)
-        new_watchlist = await engine.run_market_scanner()
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Coalesce /api/scanner/run with Active In-Flight Scanner Task
+        # ORIGINAL INTENT: Unconditionally invoked await engine.run_market_scanner(), even
+        #   when the engine loop had already spawned an active _scanner_task, causing two
+        #   concurrent pre-market scans and duplicate train_adaptive executions (2026-12-16 logs).
+        # REASON FOR CHANGE: Reuse any running asyncio.Task in engine._scanner_task before
+        #   entering run_market_scanner() so concurrent HTTP + loop triggers coalesce cleanly.
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # new_watchlist = await engine.run_market_scanner()
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        existing_task = getattr(engine, "_scanner_task", None)
+        if existing_task is not None and not existing_task.done():
+            await existing_task
+            new_watchlist = list(getattr(engine, "watchlist", []) or [])
+        else:
+            new_watchlist = await engine.run_market_scanner()
+        # =============================================================================
         scanner_status = dict(getattr(engine, "scanner_status", {}) or {})
         if scanner_status.get("outcome") == "FAILED":
             raise HTTPException(

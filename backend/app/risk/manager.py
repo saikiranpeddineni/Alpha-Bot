@@ -157,6 +157,8 @@ class AccountContext:
 
     day_trades_today: int
 
+    intraday_peak_equity: float = 0.0
+
     rolling_day_trades: int = 0
 
     is_paper: bool = False
@@ -248,6 +250,20 @@ class RiskManager:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         self.symbol_trade_counts: dict[str, int] = {}
+        # =============================================================================
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Track active session date on RiskManager (RC-1)
+        # ORIGINAL INTENT: RiskManager did not persist which trading session its intraday
+        #   counters (consecutive_losses, cooldowns, symbol_loss_counts) belonged to.
+        # REASON FOR CHANGE: Make roll_session() idempotent within the same session so
+        #   mid-session restarts cannot wipe same-session loss lockouts and cooldowns.
+        # SAFE ROLLBACK: Remove self._session_date and same-session guard in roll_session().
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # (none - _session_date attribute added)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self._session_date: date | None = None
         # =============================================================================
 
         self._pdt_warned = False
@@ -412,9 +428,29 @@ class RiskManager:
         #     }
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # [MODIFIED 2026-12-17]: Record restored _session_date on same-session checkpoint (RC-1)
+        # ORIGINAL INTENT: restore_risk_state() checked is_same_session only for
+        #   symbol_loss_counts/symbol_trade_counts, leaving no session date watermark.
+        # REASON FOR CHANGE: Persist valid parsed _session_date on RiskManager so subsequent
+        #   startup roll_session(current_session) does not wipe restored intraday counters.
+        # SAFE ROLLBACK: Comment out _session_date assignment below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # ckpt_session = data.get("session_date")
+        # curr_session = str(current_session_date) if current_session_date else (str(self.clock.session_date()) if hasattr(self, "clock") and self.clock else None)
+        # is_same_session = bool(ckpt_session and curr_session and str(ckpt_session) == str(curr_session))
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         ckpt_session = data.get("session_date")
         curr_session = str(current_session_date) if current_session_date else (str(self.clock.session_date()) if hasattr(self, "clock") and self.clock else None)
         is_same_session = bool(ckpt_session and curr_session and str(ckpt_session) == str(curr_session))
+        self._session_date = None
+        if is_same_session and ckpt_session:
+            try:
+                self._session_date = date.fromisoformat(str(ckpt_session)[:10])
+            except Exception:
+                self._session_date = None
+        # =============================================================================
 
         raw_loss_counts = data.get("symbol_loss_counts")
         if is_same_session and isinstance(raw_loss_counts, dict):
@@ -817,7 +853,29 @@ class RiskManager:
 
 
 
-    def roll_session(self, session_date) -> None:  # noqa: ANN001
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Make RiskManager.roll_session() Idempotent Within Same Session (RC-1)
+    # ORIGINAL INTENT: Cleared cooldown_until, consecutive_losses, strategy_consecutive_losses,
+    #   strategy_cooldowns, symbol_cooldowns, symbol_loss_counts, and symbol_trade_counts
+    #   unconditionally whenever roll_session(session_date) was called.
+    # REASON FOR CHANGE: engine.start() calls roll_session() on every restart; unconditional
+    #   clearing wiped same-session loss lockouts (2/2 max losses) and triggered repeat losses
+    #   across mid-session restarts (e.g., 2026-12-16 restarts wiping restored risk state).
+    # SAFE ROLLBACK: Previous unconditional clearing preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    #     self.cooldown_until = None
+    #     self.consecutive_losses = 0
+    #     self.strategy_consecutive_losses.clear()
+    #     self.strategy_cooldowns.clear()
+    #     self.symbol_cooldowns.clear()
+    #     if hasattr(self, "symbol_loss_counts"):
+    #         self.symbol_loss_counts.clear()
+    #     if hasattr(self, "symbol_trade_counts"):
+    #         self.symbol_trade_counts.clear()
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    def roll_session(self, session_date, *, force: bool = False) -> None:  # noqa: ANN001
 
         # A daily halt may clear only on a verified forward session transition.
 
@@ -839,23 +897,26 @@ class RiskManager:
 
             applog.info("risk", "New session -- daily profit lock cleared")
 
-        self.cooldown_until = None
-
-        self.consecutive_losses = 0
-
-        self.strategy_consecutive_losses.clear()
-
-        self.strategy_cooldowns.clear()
-
-        self.symbol_cooldowns.clear()
-
-        if hasattr(self, "symbol_loss_counts"):
-
-            self.symbol_loss_counts.clear()
-
-        if hasattr(self, "symbol_trade_counts"):
-
-            self.symbol_trade_counts.clear()
+        prior_session = getattr(self, "_session_date", None)
+        is_same_or_stale = (prior_session is not None and session_date <= prior_session and not force)
+        if not is_same_or_stale:
+            self.cooldown_until = None
+            self.consecutive_losses = 0
+            self.strategy_consecutive_losses.clear()
+            self.strategy_cooldowns.clear()
+            self.symbol_cooldowns.clear()
+            if hasattr(self, "symbol_loss_counts"):
+                self.symbol_loss_counts.clear()
+            if hasattr(self, "symbol_trade_counts"):
+                self.symbol_trade_counts.clear()
+            self._session_date = session_date
+        else:
+            applog.info(
+                "risk",
+                f"Preserved same-session risk state on roll_session({session_date}): "
+                f"losses={self.consecutive_losses}, symbol_locks={dict(getattr(self, 'symbol_loss_counts', {}))}",
+            )
+    # =============================================================================
 
 
 

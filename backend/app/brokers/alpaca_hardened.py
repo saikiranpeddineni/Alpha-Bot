@@ -296,8 +296,23 @@ class AlpacaBroker(legacy.AlpacaBroker):
         if self._shorting_enabled is False:
             return False
         sym = symbol.upper()
-        if sym in self._shortable_cache:
-            return self._shortable_cache[sym]
+        # =============================================================================
+        # [MODIFIED 2026-12-16]: Wire hardened is_shortable() to shared TTL cache
+        # ORIGINAL INTENT: Overrode legacy.AlpacaBroker.is_shortable with permanent dict
+        #   caching, shadowing the TTL fix in alpaca.py for all production runs.
+        # REASON FOR CHANGE: create_broker("alpaca") instantiates alpaca_hardened.AlpacaBroker,
+        #   so it must use _get_shortable_cached/_set_shortable_cached (300s True / 60s False).
+        # SAFE ROLLBACK: Restore `if sym in self._shortable_cache: return self._shortable_cache[sym]`.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if sym in self._shortable_cache:
+        #     return self._shortable_cache[sym]
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        cached = self._get_shortable_cached(sym)
+        if cached is not None:
+            return cached
+        # =============================================================================
 
         try:
             acct = await legacy._call(self._client.get_account, label="get_account")
@@ -310,7 +325,7 @@ class AlpacaBroker(legacy.AlpacaBroker):
                 return False
             self._shorting_enabled = bool(permission)
             if not self._shorting_enabled:
-                self._shortable_cache[sym] = False
+                self._set_shortable_cached(sym, False)
                 return False
         except Exception as exc:  # noqa: BLE001
             if self._shorting_enabled is None:
@@ -325,7 +340,15 @@ class AlpacaBroker(legacy.AlpacaBroker):
                 self._client.get_asset, sym, label=f"get_asset/{sym}"
             )
             shortable = asset_is_immediately_shortable(asset)
-            self._shortable_cache[sym] = shortable
+            # =============================================================================
+            # [MODIFIED 2026-12-16]: Record shortability with TTL timestamp
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._shortable_cache[sym] = shortable
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            self._set_shortable_cached(sym, shortable)
+            # =============================================================================
             return shortable
         except Exception as exc:  # noqa: BLE001
             applog.warning(

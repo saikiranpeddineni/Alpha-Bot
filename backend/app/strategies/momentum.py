@@ -72,8 +72,23 @@ class MomentumCross(Strategy):
         "rsi_max": 70.0,
         "vol_z_min": 1.2,
         "event_window_bars": 3,
-        "atr_stop_mult": 2.0,
-        "climax_stop_mult": 2.5,
+        # =============================================================================
+        # [MODIFIED 2026-12-16]: Tighten Momentum Stops, HTF Filter, ER20 & 12:00 ET Cutoff
+        # ORIGINAL INTENT: atr_stop_mult=2.0, climax_stop_mult=2.5, htf_trend_filter=False,
+        #   min_er20=0.25, no end_time cutoff.
+        # REASON FOR CHANGE: 10-session 1m-bar audit showed BKV (-$503.88, 0.07R MFE) and
+        #   COGT (-$210.25, 0.00R MFE) entered without 15m HTF alignment and wide 2.0-2.5 ATR stops.
+        # SAFE ROLLBACK: Previous values preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "atr_stop_mult": 2.0,
+        # "climax_stop_mult": 2.5,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "atr_stop_mult": 1.5,
+        "climax_stop_mult": 1.8,
+        "end_time": "12:00",
+        # =============================================================================
         # =============================================================================
         # [MODIFIED 2026-11-12]: High-Margin Reward:Risk (2.5R) and 3.5% Minimum Target Floor
         # ORIGINAL INTENT: reward_risk was 1.8 without any minimum profit margin percentage.
@@ -89,7 +104,15 @@ class MomentumCross(Strategy):
         "min_profit_pct": 0.035,
         # =============================================================================
         "trailing_stop_atr_mult": 1.5,
-        "htf_trend_filter": False,
+        # =============================================================================
+        # [MODIFIED 2026-12-16]: Enable 15m HTF Trend Filter & Raise ER20 to 0.35
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "htf_trend_filter": False,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "htf_trend_filter": True,
+        # =============================================================================
         "use_structural_vwap_filter": True,
         "min_minutes_since_open": 10,
         "max_entries_per_day": 1,
@@ -102,7 +125,7 @@ class MomentumCross(Strategy):
         # SAFE ROLLBACK: Set min_er20=0.0, use_stacked_ema_filter=False, max_climax_ema_dist_atr=99.0
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        "min_er20": 0.25,
+        "min_er20": 0.35,
         "max_climax_ema_dist_atr": 2.0,
         "climax_bar_tr_atr": 1.8,
         "climax_bar_close_pos": 0.65,
@@ -258,9 +281,14 @@ class MomentumCross(Strategy):
             return None
 
         # ---- Time and Slippage Guards ----
+        import os
+        from datetime import time as dtime
         from zoneinfo import ZoneInfo
         now_et = ctx.now.astimezone(ZoneInfo("America/New_York"))
         mins_et = now_et.hour * 60 + now_et.minute
+        end_time_str = os.environ.get("MOMENTUM_END_TIME", str(p.get("end_time", "12:00")))
+        if end_time_str and now_et.time() > dtime.fromisoformat(end_time_str):
+            return None
 
         # =============================================================================
         # [MODIFIED 2026-10-14]: CR-01 - Event tracking and entry gating

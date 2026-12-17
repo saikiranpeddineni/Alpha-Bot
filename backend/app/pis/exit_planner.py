@@ -225,6 +225,65 @@ class ExitPlanner:
             doa_r_thresh = getattr(self.config, "doa_r_threshold", -0.25)
             if history_len >= 15 and thesis.stagnation_bars >= doa_bars and peak_r < 0.30 and obs.r_multiple <= doa_r_thresh:
                 doa_stall_triggered = True
+            # =============================================================================
+            # [ADDED 2026-12-16]: Stale Sub-0.80R Green-Turned-Red Protection
+            # ORIGINAL INTENT: doa_stall_triggered only covered peak_r < 0.30, while
+            #   breakeven_trigger_r (0.80) and profit_guard_peak_r (1.20) left 0.45R-0.79R
+            #   excursions completely unprotected across multi-hour holds (e.g. ORCL 246 bars).
+            # REASON FOR CHANGE: 10-session forensic audit proved 70 losers peaked below 0.80R
+            #   (+$5,528.67 MFE) and reversed into -$12,148.75 realized losses. After 45+ bars
+            #   and 20+ stagnation bars, exit if a 0.45R+ winner gives back all gains (<= 0.0R).
+            # SAFE ROLLBACK: Remove this elif branch; preserves all PISConfig defaults & tests.
+            elif history_len >= 45 and thesis.stagnation_bars >= 20 and 0.45 <= peak_r < self.config.breakeven_trigger_r and obs.r_multiple <= 0.0:
+                doa_stall_triggered = True
+            # =============================================================================
+
+        # =============================================================================
+        # [ADDED 2026-12-16]: Per-Trade Dollar Peak Giveback Lock ($250 arm / 50% retain)
+        # ORIGINAL INTENT: Only R-based giveback guard (profit_guard_peak_r=1.80) existed.
+        # REASON FOR CHANGE: Protect $250+ unrealized winners (e.g. MUU +$314.90 -> +$52.02)
+        #   with a full exit at 50% of peak dollars, without restricting the rest of the bot.
+        # SAFE ROLLBACK: Set dollar_peak_lock_arm_usd=0.0 in PISConfig.
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Guard Dollar Peak Lock With Minimum Peak R and Priority (RC-5)
+        # ORIGINAL INTENT: dollar_peak_lock_triggered fired at any R >= 0 once peak >= $250,
+        #   with no check on has_scaled_out or min peak_r, bypassing scale_out_triggered and
+        #   giveback_guard_triggered in the action ladder.
+        # REASON FOR CHANGE: Broke test_partial_exit_decision_reports_recomputed_runner_floor
+        #   and test_giveback_guard_banks_partial_while_green; large-notional sub-0.5R dips
+        #   or already-banked runners should follow R-based partial exits first.
+        # SAFE ROLLBACK: Previous dollar_peak_lock_triggered preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # dollar_lock_arm = float(getattr(self.config, "dollar_peak_lock_arm_usd", 0.0) or 0.0)
+        # dollar_lock_retain = float(getattr(self.config, "dollar_peak_lock_retain_frac", 0.50) or 0.50)
+        # pos_dollar_scale = obs.risk_per_share * abs(obs.qty)
+        # peak_usd = max(0.0, peak_r) * pos_dollar_scale
+        # curr_usd = obs.r_multiple * pos_dollar_scale
+        # dollar_peak_lock_triggered = (
+        #     dollar_lock_arm > 0.0
+        #     and pos_dollar_scale > 0.0
+        #     and peak_usd >= dollar_lock_arm
+        #     and curr_usd <= peak_usd * dollar_lock_retain
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        dollar_lock_arm = float(getattr(self.config, "dollar_peak_lock_arm_usd", 0.0) or 0.0)
+        dollar_lock_retain = float(getattr(self.config, "dollar_peak_lock_retain_frac", 0.50) or 0.50)
+        dollar_lock_min_peak_r = float(getattr(self.config, "dollar_peak_lock_min_peak_r", 0.50) or 0.0)
+        pos_dollar_scale = obs.risk_per_share * abs(obs.qty)
+        peak_usd = max(0.0, peak_r) * pos_dollar_scale
+        curr_usd = obs.r_multiple * pos_dollar_scale
+        dollar_peak_lock_triggered = (
+            dollar_lock_arm > 0.0
+            and not has_scaled_out
+            and not scale_out_triggered
+            and pos_dollar_scale > 0.0
+            and peak_r >= dollar_lock_min_peak_r
+            and peak_usd >= dollar_lock_arm
+            and curr_usd <= peak_usd * dollar_lock_retain
+        )
+        # =============================================================================
 
         giveback_guard_triggered = False
         if (
@@ -369,9 +428,25 @@ class ExitPlanner:
         if tier2_catastrophe_breached or tier1_soft_breached:
             action = ExitAction.FULL_EXIT
             exit_ratio = 1.0
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Reorder Action Priority Below Partial Scale-Out & Giveback Guard
+        # ORIGINAL INTENT: `elif early_invalidation_breach or doa_stall_triggered or dollar_peak_lock_triggered:`
+        #   forced FULL_EXIT ahead of scale_out_triggered and giveback_guard_triggered.
+        # REASON FOR CHANGE: R-based PARTIAL_EXIT rules (scale-out and profit_giveback_guard)
+        #   must evaluate before dollar_peak_lock_triggered so scaled-out / giveback tests pass,
+        #   while still protecting unscaled $250+ winners like MUU ($314.90 -> $136.10).
+        # SAFE ROLLBACK: Original action ladder preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # elif early_invalidation_breach or doa_stall_triggered or dollar_peak_lock_triggered:
+        #     action = ExitAction.FULL_EXIT
+        #     exit_ratio = 1.0
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         elif early_invalidation_breach or doa_stall_triggered:
             action = ExitAction.FULL_EXIT
             exit_ratio = 1.0
+        # =============================================================================
         elif causal_peak_capture_triggered:
             action = ExitAction.FULL_EXIT if has_scaled_out else ExitAction.PARTIAL_EXIT
             exit_ratio = 1.0 if has_scaled_out else getattr(self.config, "scale_out_ratio", 0.50)
@@ -401,6 +476,18 @@ class ExitPlanner:
             # Bank partial profit into demonstrated weakness while still green.
             action = ExitAction.PARTIAL_EXIT
             exit_ratio = self.config.profit_guard_exit_ratio
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Apply Dollar Peak Lock After R-Based Scale-Out & Giveback Guard
+        # ORIGINAL INTENT: Replaced scale-out and giveback guard priority.
+        # REASON FOR CHANGE: Preserve FULL_EXIT protection for $250+ winners (e.g. MUU) whose
+        #   R-based giveback guard or scale-out did not fire, while keeping PARTIAL_EXIT contracts intact.
+        # SAFE ROLLBACK: Remove elif branch below.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        elif dollar_peak_lock_triggered:
+            action = ExitAction.FULL_EXIT
+            exit_ratio = 1.0
+        # =============================================================================
         elif (
             lifecycle == LifecycleState.DISTRIBUTION
             and health.overall < self.config.health_distribution_threshold
@@ -463,6 +550,16 @@ class ExitPlanner:
             reasons.append(ReasonCode.MAX_R_CEILING_REACHED)
         elif giveback_guard_triggered:
             reasons.append(ReasonCode.PROFIT_GIVEBACK_GUARD)
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Append ReasonCode.DOLLAR_PEAK_LOCK when Dollar Lock Exits
+        # ORIGINAL INTENT: Returned without tagging the decision with DOLLAR_PEAK_LOCK.
+        # REASON FOR CHANGE: Tag full exits triggered by dollar_peak_lock_triggered explicitly.
+        # SAFE ROLLBACK: Remove elif branch below.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        elif dollar_peak_lock_triggered:
+            reasons.append(ReasonCode.DOLLAR_PEAK_LOCK)
+        # =============================================================================
         elif scale_out_triggered:
             reasons.append(ReasonCode.SCALE_OUT_TARGET)
         elif target_hit:

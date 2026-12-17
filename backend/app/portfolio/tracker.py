@@ -101,6 +101,14 @@ class PortfolioTracker:
     session_date: date | None = None
     session_start_equity: float | None = None
     peak_equity: float = 0.0
+    # =============================================================================
+    # [ADDED 2026-12-16]: Intraday Peak Equity (UTC Session High-Water Mark)
+    # ORIGINAL INTENT: Only all-time peak_equity existed, never reset on roll_session.
+    # REASON FOR CHANGE: Trailing intraday profit-lock defend needs the current UTC
+    #   session's intraday peak, separate from multi-day all-time peak_equity.
+    # SAFE ROLLBACK: Remove intraday_peak_equity field.
+    intraday_peak_equity: float = 0.0
+    # =============================================================================
     # Rolling log of dates on which an intraday round-trip was completed.
     # Entries older than _PDT_WINDOW_BUSINESS_DAYS business days are pruned
     # during roll_session so the list stays bounded.
@@ -156,6 +164,7 @@ class PortfolioTracker:
             self.session_date = session
             self.session_start_equity = equity
             self.peak_equity = max(self.peak_equity, equity)
+            self.intraday_peak_equity = equity
             self.day_realized_pnl = 0.0
             window_start = _business_days_ago(session, _PDT_WINDOW_BUSINESS_DAYS)
             self._day_trade_dates = [d for d in self._day_trade_dates if d > window_start]
@@ -170,6 +179,7 @@ class PortfolioTracker:
         self.session_date = session
         self.session_start_equity = equity
         self.peak_equity = max(self.peak_equity, equity)
+        self.intraday_peak_equity = equity
         self.day_realized_pnl = 0.0
         window_start = _business_days_ago(session, _PDT_WINDOW_BUSINESS_DAYS - 1)
         self._day_trade_dates = [d for d in self._day_trade_dates if d >= window_start]
@@ -177,6 +187,7 @@ class PortfolioTracker:
 
     def mark_equity(self, equity: float, ts: datetime) -> None:
         self.peak_equity = max(self.peak_equity, equity)
+        self.intraday_peak_equity = max(self.intraday_peak_equity, equity)
         curve = self.equity_curve
         if curve and curve[-1][0] == ts:
             curve[-1] = (ts, equity)
@@ -239,6 +250,7 @@ class PortfolioTracker:
             "session_date": self.session_date.isoformat() if self.session_date else None,
             "session_start_equity": self.session_start_equity,
             "peak_equity": self.peak_equity,
+            "intraday_peak_equity": self.intraday_peak_equity,
             "day_trade_dates": [d.isoformat() for d in self._day_trade_dates],
             "day_trades_today": self.day_trades_today,
             "trades": [t.model_dump(mode="json") for t in self.trades],
@@ -269,6 +281,12 @@ class PortfolioTracker:
         self.session_start_equity = float(payload["session_start_equity"]) if payload.get("session_start_equity") is not None else None
         restored_peak = float(payload.get("peak_equity", 0.0))
         self.peak_equity = max(restored_peak, self.session_start_equity) if self.session_start_equity is not None else restored_peak
+        restored_intraday_peak = float(payload.get("intraday_peak_equity", 0.0))
+        self.intraday_peak_equity = (
+            max(restored_intraday_peak, self.session_start_equity)
+            if self.session_start_equity is not None
+            else restored_intraday_peak
+        )
         if "day_trade_dates" in payload:
             self._day_trade_dates = [date.fromisoformat(d) for d in payload.get("day_trade_dates", []) if d]
         elif payload.get("day_trades_today") and self.session_date:

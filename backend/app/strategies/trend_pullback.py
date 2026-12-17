@@ -41,6 +41,20 @@ class TrendPullback(Strategy):
                                       # Was 0.5 (0.5 std below mean = vanishingly rare: 2-3 lifetime
                                       # events). 1.0 keeps the low-vol-dip thesis while letting the
                                       # strategy actually participate.
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Restore missing min_wick_ratio default parameter
+        # ORIGINAL INTENT: Rejection candle entry logic reads p["min_wick_ratio"], originally
+        #   present before commit 7780f59 rewrote default_params without it.
+        # REASON FOR CHANGE: Prevent recurring KeyError: 'min_wick_ratio' on every trend_pullback
+        #   symbol evaluation in live and replay ticks (observed repeatedly in logs/app.log).
+        # SAFE ROLLBACK: Previous dict preserved above; comment out "min_wick_ratio" entry.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # default_params lacked "min_wick_ratio" key while L128 & L167 accessed p["min_wick_ratio"].
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "min_wick_ratio": 0.40,       # Minimum rejection wick fraction of bar range
+        # =============================================================================
         "reward_risk": 3.0,
         "min_risk_atr": 0.5,          # CR-07: Minimum EMA-gap risk distance to avoid degenerate setups
         "min_profit_pct": 0.035,      # Minimum 3.5% price gain expansion target
@@ -125,7 +139,18 @@ class TrendPullback(Strategy):
                     lower_wick = min(open_px, close_px) - low_px
                     wick_ratio = lower_wick / candle_range
 
-                    if close_px > open_px and close_px > ema20 and wick_ratio >= p["min_wick_ratio"]:
+                    # =============================================================================
+                    # [MODIFIED 2026-12-17]: Safe p.get("min_wick_ratio", 0.40) lookup
+                    # ORIGINAL INTENT: Direct dict indexing p["min_wick_ratio"].
+                    # REASON FOR CHANGE: Guard custom partial parameter overrides against KeyError.
+                    # SAFE ROLLBACK: Original line preserved below as comment.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if close_px > open_px and close_px > ema20 and wick_ratio >= p["min_wick_ratio"]:
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    if close_px > open_px and close_px > ema20 and wick_ratio >= float(p.get("min_wick_ratio", 0.40)):
+                    # =============================================================================
                         stop_loss = ema50 - 0.5 * atr14
                         risk_distance = close_px - stop_loss
                         if risk_distance < min_risk_dist:
@@ -164,7 +189,18 @@ class TrendPullback(Strategy):
                     upper_wick = high_px - max(open_px, close_px)
                     wick_ratio = upper_wick / candle_range
 
-                    if close_px < open_px and close_px < ema20 and wick_ratio >= p["min_wick_ratio"]:
+                    # =============================================================================
+                    # [MODIFIED 2026-12-17]: Safe p.get("min_wick_ratio", 0.40) lookup (Short)
+                    # ORIGINAL INTENT: Direct dict indexing p["min_wick_ratio"].
+                    # REASON FOR CHANGE: Guard custom partial parameter overrides against KeyError.
+                    # SAFE ROLLBACK: Original line preserved below as comment.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if close_px < open_px and close_px < ema20 and wick_ratio >= p["min_wick_ratio"]:
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    if close_px < open_px and close_px < ema20 and wick_ratio >= float(p.get("min_wick_ratio", 0.40)):
+                    # =============================================================================
                         stop_loss = ema50 + 0.5 * atr14
                         risk_distance = stop_loss - close_px
                         if risk_distance < min_risk_dist:

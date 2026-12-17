@@ -7,7 +7,19 @@ and bi-directional orphan auto-adopt/drain latch from TradingEngine.
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+import inspect
+# [MODIFIED 2026-12-17]: Import timedelta for Pre-Reconcile Deep Poll Lookback (RC-2B)
+# ORIGINAL INTENT: reconciliation.py imported only UTC and datetime.
+# REASON FOR CHANGE: _evaluate_position_reconciliation computes `earliest_entry - timedelta(hours=1)`
+#   when invoking poll_fills(since=...). Missing import caused NameError inside try/except.
+# SAFE ROLLBACK: Previous import line preserved below as comment.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# from datetime import UTC, datetime
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+from datetime import UTC, datetime, timedelta
+# =============================================================================
 from typing import Any
 
 from app.core.applog import applog
@@ -66,13 +78,54 @@ class TradingEngineReconciliationMixin:
                 )
                 self._release_pending_close(symbol, "stale latch")
 
-    def _reconcile_positions(self, positions: list[Position]) -> None:
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Scope _reconcile_positions & Guard In-Flight Closes (RC-2B)
+    # ORIGINAL INTENT: _reconcile_positions(positions) always swept every local symbol absent
+    #   from `positions` and popped its lot/peaks/stops unconditionally.
+    # REASON FOR CHANGE: When Case 3 orphan adoption (e.g. NVDA) called _reconcile_positions,
+    #   an unrelated in-flight close (e.g. AG) was popped without a fill/trade record.
+    #   Add optional target_symbols and prune_absent parameters and protect pending/flattening symbols.
+    # SAFE ROLLBACK: Previous signature & loop preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def _reconcile_positions(self, positions: list[Position]) -> None:
+    #     _QTY_TOL = 1e-4
+    #     broker_symbols = {p.symbol for p in positions if abs(float(p.qty)) > _QTY_TOL}
+    #     for local_symbol in list(self.portfolio._lots):
+    #         if local_symbol not in broker_symbols:
+    #             self.portfolio._lots.pop(local_symbol, None)
+    #             self._position_take_profits.pop(local_symbol, None)
+    #             self._position_peaks.pop(local_symbol, None)
+    #             self._position_troughs.pop(local_symbol, None)
+    #             self._position_initial_stops.pop(local_symbol, None)
+    #     for p in positions:
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    def _reconcile_positions(
+        self,
+        positions: list[Position],
+        *,
+        target_symbols: set[str] | None = None,
+        prune_absent: bool = True,
+    ) -> None:
         """Reconcile local lots to authoritative broker positions without erasing matching lot state."""
         _QTY_TOL = 1e-4  # fractional-share/rounding tolerance; 1e-9 caused permanent mismatch thrash
         broker_symbols = {p.symbol for p in positions if abs(float(p.qty)) > _QTY_TOL}
+        pending_close = set(getattr(self, "_pending_close_symbols", ()) or ())
+        flattening = set(getattr(self, "_flattening_symbols", ()) or ())
 
         for local_symbol in list(self.portfolio._lots):
             if local_symbol not in broker_symbols:
+                if not prune_absent:
+                    continue
+                if target_symbols is not None and local_symbol not in target_symbols:
+                    continue
+                if local_symbol in pending_close or local_symbol in flattening:
+                    applog.debug(
+                        "engine.reconciliation",
+                        f"{local_symbol}: skipping orphan prune while close/flatten is in-flight",
+                    )
+                    continue
                 self.portfolio._lots.pop(local_symbol, None)
                 self._position_take_profits.pop(local_symbol, None)
                 self._position_peaks.pop(local_symbol, None)
@@ -80,6 +133,9 @@ class TradingEngineReconciliationMixin:
                 self._position_initial_stops.pop(local_symbol, None)
 
         for p in positions:
+            if target_symbols is not None and p.symbol not in target_symbols:
+                continue
+    # =============================================================================
             existing_lot = self.portfolio._lots.get(p.symbol)
             if existing_lot is not None:
                 qty_matches = abs(float(existing_lot.qty) - float(p.qty)) <= _QTY_TOL
@@ -302,16 +358,108 @@ class TradingEngineReconciliationMixin:
                 )
 
                 if self._position_reconciliation_mismatch_streak >= 3:
+                    # =============================================================================
+                    # [MODIFIED 2026-12-17]: Deep Poll + Drain Across Cases 1/2/3 & Scoped Reconcile (RC-2B)
+                    # ORIGINAL INTENT: Only Case 1 called _drain_fills, poll_fills() used default cursor
+                    #   window, and Cases 1/2/3 all invoked unscoped self._reconcile_positions(broker_positions).
+                    # REASON FOR CHANGE: Case 2/3 also missed pending fills (e.g. NVDA qty mismatch / AG
+                    #   in-flight wipe), and default cursor skipped older bracket/OTO parent orders.
+                    #   Poll from earliest local lot entry_time (-1h), drain fills ONCE before all 3 cases,
+                    #   recompute mismatches from updated lots, and pass scoped target_symbols/prune_absent.
+                    # SAFE ROLLBACK: Previous Case 1/2/3 block preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if hasattr(self.broker, "poll_fills"):
+                    #     try:
+                    #         await self.broker.poll_fills()
+                    #     except Exception:
+                    #         pass
+                    # absent_at_broker = {s for s in unexplained_mismatches if s in db_syms and s not in broker_syms}
+                    # if absent_at_broker:
+                    #     drain_fn = getattr(self, "_drain_fills", None)
+                    #     if drain_fn is not None: ...
+                    #     if absent_at_broker:
+                    #         self._reconcile_positions(broker_positions)
+                    # ...
+                    # qty_mismatch = {s for s in unexplained_mismatches if s in broker_syms and s in db_syms}
+                    # if qty_mismatch:
+                    #     self._reconcile_positions(broker_positions)
+                    # ...
+                    # orphan_at_broker = {s for s in unexplained_mismatches if s in broker_syms and s not in db_syms}
+                    # if orphan_at_broker:
+                    #     self._reconcile_positions(broker_positions)
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     if hasattr(self.broker, "poll_fills"):
                         try:
-                            await self.broker.poll_fills()
-                        except Exception:
-                            pass
+                            earliest_entry = None
+                            for _lot in (lots.values() if isinstance(lots, dict) else ()):
+                                # Preserve fallback to entry_time for mocks while supporting PortfolioTracker._OpenLot.entry_ts
+                                _ts = getattr(_lot, "entry_ts", None) or getattr(_lot, "entry_time", None)
+                                if isinstance(_ts, datetime):
+                                    _ts_utc = _ts if _ts.tzinfo is not None else _ts.replace(tzinfo=UTC)
+                                    if earliest_entry is None or _ts_utc < earliest_entry:
+                                        earliest_entry = _ts_utc
+                            poll_params = inspect.signature(self.broker.poll_fills).parameters
+                            if earliest_entry is not None and "since" in poll_params:
+                                await self.broker.poll_fills(since=earliest_entry - timedelta(hours=1))
+                            else:
+                                await self.broker.poll_fills()
+                        except Exception as exc:
+                            applog.warning("engine.reconciliation", f"Pre-reconcile poll_fills failed: {exc}")
 
-                    # Case 1: Ghost DB lots (closed at broker, but lingered locally)
+                    drain_fn = getattr(self, "_drain_fills", None)
+                    if drain_fn is not None:
+                        try:
+                            drain_res = drain_fn(now)
+                            if inspect.isawaitable(drain_res):
+                                await drain_res
+                        except Exception as exc:
+                            applog.warning("engine.reconciliation", f"Pre-reconcile fill drain failed: {exc}")
+
+                    current_lots = getattr(self.portfolio, "_lots", {}) if self.portfolio else lots
+                    db_syms = (
+                        {
+                            sym: float(lot.qty)
+                            for sym, lot in current_lots.items()
+                            if hasattr(lot, "qty") and abs(float(lot.qty)) > 1e-9
+                        }
+                        if isinstance(current_lots, dict)
+                        else db_syms
+                    )
+                    mismatched_syms = {
+                        s for s in set(broker_syms) | set(db_syms)
+                        if abs(broker_syms.get(s, 0.0) - db_syms.get(s, 0.0)) > 1e-6
+                    }
+                    in_flight_syms = (
+                        {
+                            getattr(o, "symbol", "").upper()
+                            for o in open_orders
+                            if getattr(o, "symbol", "")
+                        }
+                        | set(getattr(self, "_pending_close_symbols", ()) or ())
+                        | set(getattr(self, "_flattening_symbols", ()) or ())
+                    )
+                    unexplained_mismatches = mismatched_syms - in_flight_syms
+
+                    def _call_scoped_reconcile(target_syms: set[str], *, prune_absent: bool) -> None:
+                        try:
+                            rec_params = inspect.signature(self._reconcile_positions).parameters
+                        except (TypeError, ValueError):
+                            rec_params = {}
+                        if "target_symbols" in rec_params and "prune_absent" in rec_params:
+                            self._reconcile_positions(
+                                broker_positions,
+                                target_symbols=target_syms,
+                                prune_absent=prune_absent,
+                            )
+                        else:
+                            self._reconcile_positions(broker_positions)
+
+                    # Case 1: Ghost DB lots (closed at broker, but lingered locally after fill drain)
                     absent_at_broker = {s for s in unexplained_mismatches if s in db_syms and s not in broker_syms}
                     if absent_at_broker:
-                        self._reconcile_positions(broker_positions)
+                        _call_scoped_reconcile(absent_at_broker, prune_absent=True)
                         for sym in absent_at_broker:
                             applog.warning(
                                 "engine.reconciliation",
@@ -329,7 +477,7 @@ class TradingEngineReconciliationMixin:
                     # Case 2: Quantity mismatch on active positions (e.g. stock split or partial fill divergence)
                     qty_mismatch = {s for s in unexplained_mismatches if s in broker_syms and s in db_syms}
                     if qty_mismatch:
-                        self._reconcile_positions(broker_positions)
+                        _call_scoped_reconcile(qty_mismatch, prune_absent=False)
                         applog.warning(
                             "engine.heartbeat",
                             f"Broker truth quantity resynchronized for {qty_mismatch}: "
@@ -339,7 +487,7 @@ class TradingEngineReconciliationMixin:
                     # Case 3: Orphan positions held at broker with NO local lot (e.g. split remnants or external trades)
                     orphan_at_broker = {s for s in unexplained_mismatches if s in broker_syms and s not in db_syms}
                     if orphan_at_broker:
-                        self._reconcile_positions(broker_positions)
+                        _call_scoped_reconcile(orphan_at_broker, prune_absent=False)
                         for orphan_sym in orphan_at_broker:
                             lot = getattr(self.portfolio, "_lots", {}).get(orphan_sym) if self.portfolio else None
                             stop_val = getattr(lot, "stop_loss", None) if lot else "N/A"
@@ -356,6 +504,7 @@ class TradingEngineReconciliationMixin:
                                     "stop_loss": stop_val,
                                     "details": f"Broker orphan adopted into active portfolio lots with protective stop {stop_val}.",
                                 })
+                    # =============================================================================
                             applog.error(
                                 "engine.heartbeat",
                                 f"CRITICAL: Orphan position at broker detected for {orphan_sym} (broker holds {broker_syms.get(orphan_sym)} with no active DB lot). "

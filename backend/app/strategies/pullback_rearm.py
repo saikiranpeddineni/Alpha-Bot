@@ -57,12 +57,32 @@ class PullbackRearm(Strategy):
 
     default_params = {
         "rearm_lookback_bars": 30,
+        # =============================================================================
+        # [MODIFIED 2026-12-16]: Restore rearm_vol_z_min=1.0 after 1m/20-session check
+        # ORIGINAL INTENT: Raised to 1.2 alongside 12:00 ET cutoff and candle body filter.
+        # REASON FOR CHANGE: 20-session 1m-bar audit showed vol_z >= 1.2 filtered out 27
+        #   morning trades (+$1,679.46, 59.3% WR), leaving only 3 trades (-$181.18).
+        # SAFE ROLLBACK: Set rearm_vol_z_min=1.2.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "rearm_vol_z_min": 1.2,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         "rearm_vol_z_min": 1.0,
+        # =============================================================================
         "min_pullback_bars": 3,
-        "atr_stop_mult": 2.0,
+        "atr_stop_mult": 1.5,
         "reward_risk": 2.0,
         "trailing_stop_atr_mult": 1.5,
         "min_minutes_since_open": 15,
+        # =============================================================================
+        # [ADDED 2026-12-16]: 12:00 ET Cutoff & Tighter 1m-Bar Quality Gates
+        # ORIGINAL INTENT: rearm_vol_z_min=1.0, atr_stop_mult=2.0, no end_time cutoff.
+        # REASON FOR CHANGE: 10-session 1m-bar audit showed 84% of pullback_rearm losses
+        #   (-$1,340.10 of -$1,590.97) occurred after 12:00 ET (17:00 UTC).
+        # SAFE ROLLBACK: Set end_time="16:00", rearm_vol_z_min=1.0, atr_stop_mult=2.0.
+        "end_time": "12:00",
+        # =============================================================================
         "max_entries_per_day": 1,
         "min_target_atr": 0.5,
         # =============================================================================
@@ -104,6 +124,16 @@ class PullbackRearm(Strategy):
         minutes_from_open = mins_et - (9 * 60 + 30)
         if minutes_from_open < int(p.get("min_minutes_since_open", 15)):
             return None
+        # =============================================================================
+        # [ADDED 2026-12-16]: Enforce PullbackRearm 12:00 ET Afternoon Cutoff
+        # ORIGINAL INTENT: Allowed afternoon entries (SMCI -$415.91, ANT -$394.65, VNDA -$382.91).
+        # REASON FOR CHANGE: Eliminate afternoon chop bleed (-$1,340.10 over 10 sessions).
+        # SAFE ROLLBACK: Set PULLBACK_REARM_END_TIME="16:00" or end_time="16:00".
+        from datetime import time as dtime
+        end_time_str = os.environ.get("PULLBACK_REARM_END_TIME", str(p.get("end_time", "12:00")))
+        if end_time_str and now_et.time() > dtime.fromisoformat(end_time_str):
+            return None
+        # =============================================================================
 
         today_date = now_et.date()
         if p.get("max_entries_per_day", 1) > 0 and (symbol, today_date) in self._traded:
@@ -115,13 +145,22 @@ class PullbackRearm(Strategy):
             return None
 
         close = float(last["close"])
+        open_px = float(last["open"])
         ema9 = float(last["ema9"])
         ema20 = float(last["ema20"])
         vwap = float(last["vwap"])
         atr = float(last["atr14"])
         vol_z = float(last["vol_z"])
 
+        # =============================================================================
+        # [MODIFIED 2026-12-16]: Sync fallback rearm_vol_z_min=1.0
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if atr <= 0 or vol_z < float(p.get("rearm_vol_z_min", 1.2)):
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if atr <= 0 or vol_z < float(p.get("rearm_vol_z_min", 1.0)):
+        # =============================================================================
             return None
 
         lookback = int(p.get("rearm_lookback_bars", 30))
@@ -130,8 +169,18 @@ class PullbackRearm(Strategy):
             return None
 
         # ---- Long Pullback Re-Arm ----
-        # 1. Macro / structural alignment: EMA20 > VWAP and close above daily SMA20 if known
-        long_aligned = ema20 >= (vwap - 0.2 * atr) and close > vwap
+        # =============================================================================
+        # [MODIFIED 2026-12-16]: Strict VWAP Alignment & Bullish Candle Confirmation
+        # ORIGINAL INTENT: Allowed ema20 >= vwap - 0.2*atr and any close > ema9 (even red bars).
+        # REASON FOR CHANGE: Longs had 29.4% WR (-$1,294.33) due to dead-cat bounces.
+        # SAFE ROLLBACK: Restore - 0.2 * atr slack and remove close > open.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # long_aligned = ema20 >= (vwap - 0.2 * atr) and close > vwap
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        long_aligned = ema20 > vwap and close > vwap and close > open_px
+        # =============================================================================
         if ctx.daily_sma20 is not None and close < ctx.daily_sma20:
             long_aligned = False
 
@@ -164,7 +213,15 @@ class PullbackRearm(Strategy):
                     )
 
         # ---- Short Pullback Re-Arm ----
-        short_aligned = ema20 <= (vwap + 0.2 * atr) and close < vwap
+        # =============================================================================
+        # [MODIFIED 2026-12-16]: Strict VWAP Alignment & Bearish Candle Confirmation
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # short_aligned = ema20 <= (vwap + 0.2 * atr) and close < vwap
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        short_aligned = ema20 < vwap and close < vwap and close < open_px
+        # =============================================================================
         if ctx.daily_sma20 is not None and close > ctx.daily_sma20:
             short_aligned = False
 

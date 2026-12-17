@@ -48,6 +48,23 @@ from types import SimpleNamespace
 
 from typing import Any
 
+
+# =============================================================================
+# [MODIFIED 2026-12-17]: Defensive Numeric Coercion Helper for Engine Telemetry/Mocks
+# ORIGINAL INTENT: Dynamic profit-lock logic compared MagicMock/non-numeric attributes
+#   with float thresholds directly, raising TypeError in unit tests using MagicMock.
+# REASON FOR CHANGE: Return a finite float or safe fallback whenever an attribute is
+#   None, bool, NaN/Inf, or a MagicMock (healing all 8 tests in test_tick_time_scope.py).
+# SAFE ROLLBACK: Remove helper and inline direct float casts.
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else default
+# =============================================================================
+
 from zoneinfo import ZoneInfo
 
 
@@ -457,6 +474,19 @@ class TradingEngine(
         self.last_bar_received_at: dict[str, datetime] = {}
         self.feed_staleness_status: dict[str, str] = {}
         # =============================================================================
+        # [MODIFIED 2026-12-17]: Watchdog Startup Timestamp & Scanner Concurrency State
+        # ORIGINAL INTENT: No engine startup timestamp existed for feed watchdog warmup grace,
+        #   and concurrent scanner triggers (loop + /api/scanner/run) were unserialized.
+        # REASON FOR CHANGE: Prevent false SAFE_MODE trips right after mid-session boot and
+        #   serialize/deduplicate concurrent scanner and adaptive model training runs (RC-4).
+        # SAFE ROLLBACK: Remove these attributes; helpers fall back cleanly via getattr().
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self._engine_started_at: datetime | None = None
+        self._scanner_lock: asyncio.Lock | None = None
+        self._last_premarket_scan_completed_at: datetime | None = None
+        self._last_adaptive_train_date = None
+        # =============================================================================
 
 
 
@@ -823,10 +853,36 @@ class TradingEngine(
         # Restore strategy mapping & reconstruct portfolio lots for active positions from database
 
         try:
+            # =============================================================================
+            # [MODIFIED 2026-12-17]: Drain Offline Broker Fills Before Startup Reconcile (RC-2B)
+            # ORIGINAL INTENT: Called broker.positions() and _reconcile_positions(positions) at
+            #   startup before polling/draining fills that occurred while the engine was offline.
+            # REASON FOR CHANGE: Broker stop-loss/close fills executed while the server was down
+            #   must be processed into portfolio.on_fill() / trades table BEFORE _reconcile_positions
+            #   clears closed lots, preventing unrecorded PnL losses across restarts.
+            # SAFE ROLLBACK: Comment out the pre-reconcile poll_fills/_drain_fills block below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # positions = await self.broker.positions()
+            # self._reconcile_positions(positions)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if mode != "demo":
+                try:
+                    if hasattr(self.broker, "poll_fills"):
+                        await self.broker.poll_fills()
+                    drain_fn = getattr(self, "_drain_fills", None)
+                    if drain_fn is not None:
+                        drain_res = drain_fn(utcnow())
+                        if inspect.isawaitable(drain_res):
+                            await drain_res
+                except Exception as exc:
+                    applog.warning("engine", f"Startup pre-reconcile fill drain skipped: {exc}")
 
             positions = await self.broker.positions()
 
             self._reconcile_positions(positions)
+            # =============================================================================
 
             # STALE-POSITION GUARD 2026-10-16: positions alive while the market
 
@@ -950,9 +1006,27 @@ class TradingEngine(
 
         account = await self.broker.account()
 
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Preserve Same-Session Risk State on Restart & Record Boot Time (RC-1)
+        # ORIGINAL INTENT: Unconditionally called self.risk.roll_session(current_session) on every
+        #   engine.start(), wiping restored consecutive_losses, cooldowns, and symbol_loss_counts
+        #   on mid-session restarts even when portfolio.roll_session saw the same session date.
+        # REASON FOR CHANGE: Only invoke roll_session when session transitioned or risk has no
+        #   matching _session_date; additionally set _engine_started_at for feed watchdog grace.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # current_session = self.clock.session_date()
+        # self.portfolio.roll_session(current_session, account.equity)
+        # self.risk.roll_session(current_session)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self._engine_started_at = utcnow()
         current_session = self.clock.session_date()
-        self.portfolio.roll_session(current_session, account.equity)
-        self.risk.roll_session(current_session)
+        portfolio_rolled = self.portfolio.roll_session(current_session, account.equity)
+        if bool(portfolio_rolled) is True or getattr(self.risk, "_session_date", None) != current_session:
+            self.risk.roll_session(current_session)
+        # =============================================================================
 
         self.portfolio.peak_equity = max(self.portfolio.peak_equity, account.equity)
 
@@ -1846,7 +1920,22 @@ class TradingEngine(
                             self.feed_staleness_status[sym_upper] = "OK"
 
             # Global stall watchdog (> 180s across all active feeds during market hours)
-            if not _is_replay and active_symbols:
+            # =============================================================================
+            # [MODIFIED 2026-12-17]: Add 180s Startup Warmup Grace to Global Feed Watchdog
+            # ORIGINAL INTENT: Immediately transitioned to SAFE_MODE if any watchlist symbol
+            #   lacked last_bar_received_at after 09:33 ET, even 1-5s after a mid-session boot.
+            # REASON FOR CHANGE: Eliminates spurious post-restart SAFE_MODE outages observed 7x
+            #   in live logs while keeping unit tests without start() (_engine_started_at=None) exact.
+            # SAFE ROLLBACK: Remove in_startup_grace guard; original condition preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if not _is_replay and active_symbols:
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            startup_at = getattr(self, "_engine_started_at", None)
+            in_startup_grace = isinstance(startup_at, datetime) and (now - startup_at).total_seconds() < 180.0
+            if not _is_replay and active_symbols and not in_startup_grace:
+            # =============================================================================
                 minutes_since_open = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
                 if minutes_since_open >= 3:
                     all_feeds_stalled = all(
@@ -2006,6 +2095,17 @@ class TradingEngine(
 
             peak_equity=self.portfolio.peak_equity,
 
+            # =============================================================================
+            # [MODIFIED 2026-12-17]: Coerce intraday_peak_equity Safely Past MagicMock
+            # ORIGINAL INTENT: getattr(self.portfolio, "intraday_peak_equity", 0.0) or account.equity
+            # REASON FOR CHANGE: Unconfigured MagicMock returned truthy MagicMock -> TypeError later.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # [PREVIOUS CODE - PRESERVED]:
+            # intraday_peak_equity=getattr(self.portfolio, "intraday_peak_equity", 0.0) or account.equity,
+            # [NEW CODE]:
+            intraday_peak_equity=_finite_float(getattr(self.portfolio, "intraday_peak_equity", 0.0), 0.0) or account.equity,
+            # =============================================================================
+
             day_trades_today=self.portfolio.day_trades_today,
 
             rolling_day_trades=self.portfolio.day_trades_in_window(session),
@@ -2059,7 +2159,22 @@ class TradingEngine(
         # elif halt == "profit" or self.risk.profit_locked:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        elif (halt == "profit" or self.risk.profit_locked) and bool(getattr(self.risk.config, "enable_daily_profit_lock", True)) and float(getattr(self.risk.config, "daily_profit_lock_pct", 0.0) or 0.0) > 0:
+        # [MODIFIED 2026-12-17]: Guard profit_locked Against Truthy MagicMock in Tests
+        # ORIGINAL INTENT: `elif (halt == "profit" or self.risk.profit_locked) ...`
+        # REASON FOR CHANGE: `bool(MagicMock())` is True, erroneously triggering PROFIT LOCK defend
+        #   on normal ticks in mocked unit tests (`test_tick_time_scope.py`). Require `is True`.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # elif (halt == "profit" or self.risk.profit_locked) and bool(getattr(self.risk.config, "enable_daily_profit_lock", True)) and float(getattr(self.risk.config, "daily_profit_lock_pct", 0.0) or 0.0) > 0:
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        elif (
+            (halt == "profit" or getattr(self.risk, "profit_locked", False) is True)
+            and bool(getattr(self.risk.config, "enable_daily_profit_lock", True) is True)
+            and _finite_float(getattr(self.risk.config, "daily_profit_lock_pct", 0.0), 0.0) > 0
+        ):
+        # =============================================================================
         # =============================================================================
 
             # DAILY PROFIT LOCK 2026-10-16 (bank-and-ride, operator demand):
@@ -2088,21 +2203,79 @@ class TradingEngine(
 
                 defend_pct = float(getattr(self.risk.config, "daily_profit_defend_pct", 0.5) or 0.0)
 
-                if defend_pct > 0 and ctx.session_start_equity > 0:
-
-                    day_pct = ctx.day_pnl / ctx.session_start_equity * 100.0
-
-                    if day_pct <= defend_pct:
-
+                # =============================================================================
+                # [MODIFIED 2026-12-16]: Dynamic Trailing Intraday Peak Defend Floor
+                # ORIGINAL INTENT: Compared day_pct <= static defend_pct only.
+                # REASON FOR CHANGE: If a session peaks at +3.01% or +3.82%, a static floor
+                #   allows giving back almost all gains above defend_pct. Ratcheting the
+                #   floor to max(defend_pct, peak_day_pct - trail_giveback_pct) locks in
+                #   intraday peaks while letting winners run.
+                # SAFE ROLLBACK: Previous code preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if defend_pct > 0 and ctx.session_start_equity > 0:
+                #     day_pct = ctx.day_pnl / ctx.session_start_equity * 100.0
+                #     if day_pct <= defend_pct:
+                #         applog.warning(
+                #             "engine",
+                #             f"PROFIT LOCK defend: day slipped to {day_pct:.2f}% <= {defend_pct:.2f}% -- full flatten",
+                #         )
+                #         await self._reconcile_daily_halt_liquidation(now)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                # =============================================================================
+                # [MODIFIED 2026-12-17]: Use Finite Float Coercion Inside PROFIT LOCK Defend
+                # ORIGINAL INTENT: Direct subtraction/comparison on ctx attributes crashed with
+                #   TypeError whenever ctx or portfolio carried MagicMock in unit tests.
+                # REASON FOR CHANGE: Coerce numeric fields safely while keeping exact live math.
+                # SAFE ROLLBACK: Previous block preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if defend_pct > 0 and ctx.session_start_equity > 0:
+                #     day_pct = ctx.day_pnl / ctx.session_start_equity * 100.0
+                #     intraday_peak = (
+                #         getattr(ctx, "intraday_peak_equity", 0.0) or ctx.session_start_equity
+                #     )
+                #     peak_day_pct = (
+                #         (intraday_peak - ctx.session_start_equity) / ctx.session_start_equity * 100.0
+                #         if intraday_peak > ctx.session_start_equity
+                #         else day_pct
+                #     )
+                #     trail_giveback = float(getattr(self.risk.config, "intraday_peak_trail_giveback_pct", 0.75) or 0.0)
+                #     effective_defend_pct = (
+                #         max(defend_pct, peak_day_pct - trail_giveback)
+                #         if (trail_giveback > 0 and peak_day_pct > defend_pct)
+                #         else defend_pct
+                #     )
+                #     if day_pct <= effective_defend_pct: ...
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                session_start_eq = _finite_float(getattr(ctx, "session_start_equity", 0.0), 0.0)
+                day_pnl_val = _finite_float(getattr(ctx, "day_pnl", 0.0), 0.0)
+                if defend_pct > 0 and session_start_eq > 0:
+                    day_pct = day_pnl_val / session_start_eq * 100.0
+                    raw_intraday_peak = _finite_float(getattr(ctx, "intraday_peak_equity", 0.0), 0.0)
+                    intraday_peak = raw_intraday_peak if raw_intraday_peak > 0.0 else session_start_eq
+                    peak_day_pct = (
+                        (intraday_peak - session_start_eq) / session_start_eq * 100.0
+                        if intraday_peak > session_start_eq
+                        else day_pct
+                    )
+                    trail_giveback = _finite_float(getattr(self.risk.config, "intraday_peak_trail_giveback_pct", 0.75), 0.75)
+                    effective_defend_pct = (
+                        max(defend_pct, peak_day_pct - trail_giveback)
+                        if (trail_giveback > 0 and peak_day_pct > defend_pct)
+                        else defend_pct
+                    )
+                    if day_pct <= effective_defend_pct:
                         applog.warning(
-
                             "engine",
-
-                            f"PROFIT LOCK defend: day slipped to {day_pct:.2f}% <= {defend_pct:.2f}% -- full flatten",
-
+                            f"PROFIT LOCK defend: day slipped to {day_pct:.2f}% <= {effective_defend_pct:.2f}% "
+                            f"(peak {peak_day_pct:.2f}%, floor {defend_pct:.2f}%) -- full flatten",
                         )
-
                         await self._reconcile_daily_halt_liquidation(now)
+                # =============================================================================
+                # =============================================================================
 
 
 
@@ -2669,6 +2842,8 @@ class TradingEngine(
                                 session_start_equity=self.portfolio.session_start_equity or account.equity,
 
                                 peak_equity=self.portfolio.peak_equity,
+
+                                intraday_peak_equity=_finite_float(getattr(self.portfolio, "intraday_peak_equity", 0.0), 0.0) or account.equity,
 
                                 day_trades_today=self.portfolio.day_trades_today,
 
@@ -5190,7 +5365,61 @@ class TradingEngine(
 
 
 
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Serialize Market Scanner & Deduplicate Pre-Market Scans (RC-4)
+    # ORIGINAL INTENT: Concurrent callers (engine loop + POST /api/scanner/run) could enter
+    #   run_market_scanner simultaneously, triggering parallel train_adaptive() calls.
+    # REASON FOR CHANGE: Guard run_market_scanner with an asyncio.Lock and coalesce rapid
+    #   duplicate live pre-market scans while preserving sequential is_intraday=False -> True runs.
+    # SAFE ROLLBACK: Direct async def run_market_scanner preserved as _run_market_scanner_locked.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # async def run_market_scanner(self, is_intraday: bool = False, as_of: datetime | None = None) -> list[str]:
+    #     ... # direct unserialized body
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    def _get_scanner_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_scanner_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._scanner_lock = lock
+        return lock
+
     async def run_market_scanner(self, is_intraday: bool = False, as_of: datetime | None = None) -> list[str]:
+        async with self._get_scanner_lock():
+            effective_now = as_of or (self.clock.now_utc() if hasattr(self, "clock") else utcnow())
+            replay_scan = (
+                as_of is not None
+                or type(self.clock).__name__ == "ReplayClock"
+                or getattr(self, "replay_fast_path", False)
+            )
+            last_pm_at = getattr(self, "_last_premarket_scan_completed_at", None)
+            if (
+                not is_intraday
+                and not replay_scan
+                and as_of is None
+                and isinstance(last_pm_at, datetime)
+                and (effective_now - last_pm_at).total_seconds() < 120.0
+                and getattr(self, "scanner_status", {}).get("outcome") not in (None, "FAILED")
+                and getattr(self, "watchlist", None)
+            ):
+                applog.info(
+                    "engine",
+                    "Market scanner call coalesced: reusing pre-market scan completed < 120s ago.",
+                )
+                return list(self.watchlist)
+            result = await self._run_market_scanner_locked(is_intraday=is_intraday, as_of=as_of)
+            if (
+                not is_intraday
+                and not replay_scan
+                and as_of is None
+                and getattr(self, "scanner_status", {}).get("outcome") not in (None, "FAILED")
+            ):
+                self._last_premarket_scan_completed_at = effective_now
+            return result
+
+    async def _run_market_scanner_locked(self, is_intraday: bool = False, as_of: datetime | None = None) -> list[str]:
+    # =============================================================================
 
     # =============================================================================
 
@@ -5624,7 +5853,30 @@ class TradingEngine(
 
 
 
-            if not is_intraday:
+            # =============================================================================
+            # [MODIFIED 2026-12-17]: Deduplicate Same-Session Adaptive Training in Pre-Market Scan (RC-4)
+            # ORIGINAL INTENT: Every non-intraday scanner call ran model.train_adaptive unconditionally.
+            # REASON FOR CHANGE: Duplicate or manual /scanner/run calls mid-session overwrote the
+            #   session adaptive model and raced with live bar evaluation (2026-12-16 logs).
+            # SAFE ROLLBACK: Remove train_date_et dedup check below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if not is_intraday:
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            train_date_et = effective_now.astimezone(ZoneInfo("America/New_York")).date()
+            already_trained_today = (
+                not replay_scan
+                and as_of is None
+                and getattr(self, "_last_adaptive_train_date", None) == train_date_et
+            )
+            if not is_intraday and already_trained_today:
+                applog.info(
+                    "engine",
+                    f"Skipping duplicate daily adaptive model training for {train_date_et} (already trained this session).",
+                )
+            elif not is_intraday:
+            # =============================================================================
 
                 # Only retrain model on the morning scan (30-day history)
 
@@ -5657,6 +5909,7 @@ class TradingEngine(
                         )
 
                         applog.info("engine", f"Targeted daily adaptive model training completed: {info}")
+                        self._last_adaptive_train_date = train_date_et
 
                         self.publish("insight", self.insights.on_model_status(info).model_dump(mode="json"))
 

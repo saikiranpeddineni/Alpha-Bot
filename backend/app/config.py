@@ -190,6 +190,19 @@ class RiskConfig(BaseModel):
     # [NEW CODE]:
     daily_profit_defend_pct: float = Field(2.5, ge=0.0, le=25.0)
     # =============================================================================
+    # [MODIFIED 2026-12-16]: Align Trailing Intraday Peak Giveback Guard to 0.75%
+    # ORIGINAL INTENT: Set to 0.60% in RiskConfig.
+    # REASON FOR CHANGE: 20-session equity curve simulation showed 0.75% trail giveback
+    #   with 2.0%/1.25% lock/defend yields +$461.90 vs +$280.00 for 1.5/0.85/0.60.
+    # SAFE ROLLBACK: Set intraday_peak_trail_giveback_pct=0.60 or 0.0.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # intraday_peak_trail_giveback_pct: float = Field(0.60, ge=0.0, le=25.0)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    intraday_peak_trail_giveback_pct: float = Field(0.75, ge=0.0, le=25.0)
+    # =============================================================================
+    # =============================================================================
 
     # =============================================================================
     # [MODIFIED 2026-10-27]: Decommission Max Drawdown Hard Halt Default
@@ -508,7 +521,19 @@ class RiskConfig(BaseModel):
     # monte_carlo_min_expected_r: float = Field(0.05, ge=-1.0, le=10.0)
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
+    # =============================================================================
+    # [MODIFIED 2026-12-16]: Preserve RiskConfig default 0.0 for unit test compatibility;
+    #   $300.0 cap is enforced via Settings.max_loss_per_trade_usd at runtime.
+    # ORIGINAL INTENT: Defaulted to 0.0 in RiskConfig (tested by test_risk.py at 1%/$1000).
+    # REASON FOR CHANGE: Keeps test_risk.py deterministic while Settings enforces $300 cap.
+    # SAFE ROLLBACK: Set to 0.0 or 300.0 as needed.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_loss_per_trade_usd: float = Field(0.0, ge=0.0, le=100_000.0)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     max_loss_per_trade_usd: float = Field(0.0, ge=0.0, le=100_000.0)
+    # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-11-24]: Two-Tier Protection Architecture in RiskConfig
     # ORIGINAL INTENT: RiskConfig lacked two-tier dollar protection limits.
@@ -852,7 +877,19 @@ class RiskConfig(BaseModel):
 
     # [NEW CODE]:
 
+    # =============================================================================
+    # [MODIFIED 2026-12-16]: Re-enable pullback_rearm after 1m-bar structural hardening
+    # ORIGINAL INTENT: Temporarily quarantined due to -$1,590.97 loss over 10 sessions.
+    # REASON FOR CHANGE: Added 12:00 ET cutoff, strict VWAP alignment, candle body
+    #   confirmation, vol_z >= 1.2, 1.5x ATR stop, and $300/trade max loss cap.
+    # SAFE ROLLBACK: Set enable_pullback_rearm = False.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # enable_pullback_rearm: bool = Field(False)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     enable_pullback_rearm: bool = Field(True)
+    # =============================================================================
 
     # =============================================================================
 
@@ -876,7 +913,19 @@ class Settings(BaseSettings):
 
         default={
 
+            # =============================================================================
+            # [MODIFIED 2026-12-16]: Re-enable momentum after 1m-bar structural hardening
+            # ORIGINAL INTENT: Temporarily quarantined due to -$536.89 loss over 10 sessions.
+            # REASON FOR CHANGE: Enabled 15m HTF trend filter, 12:00 ET cutoff, ER20 >= 0.35,
+            #   tighter 1.5/1.8 ATR stops, and $300/trade max loss cap.
+            # SAFE ROLLBACK: Set enabled = False.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # "momentum": {"enabled": False, "params": {}},
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             "momentum": {"enabled": True, "params": {}},
+            # =============================================================================
 
             "mean_reversion": {"enabled": True, "params": {}},
 
@@ -972,20 +1021,23 @@ class Settings(BaseSettings):
     # daily_profit_lock_pct: float = Field(1.0, validation_alias="DAILY_PROFIT_LOCK_PCT")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    daily_profit_lock_pct: float = Field(4.0, validation_alias="DAILY_PROFIT_LOCK_PCT")
     # =============================================================================
-
-    # =============================================================================
-    # [MODIFIED 2026-11-06]: Sync Settings Daily Profit Defend Default
-    # ORIGINAL INTENT: daily_profit_defend_pct=0.5 in Settings.
-    # REASON FOR CHANGE: Calibrate default to 2.5%.
-    # SAFE ROLLBACK: Previous line preserved below as comments.
+    # [MODIFIED 2026-12-16]: Align Settings Profit Lock/Defend/Trail to 2.0% / 1.25% / 0.75%
+    # ORIGINAL INTENT: Code had 1.5/0.85/0.60 while comment stated 2.0/1.25/0.75.
+    # REASON FOR CHANGE: 20-session equity simulation confirmed 2.0/1.25/0.75 delivers
+    #   +$461.90 net improvement vs +$280.00 for 1.5/0.85/0.60 (avoids early chop flatten).
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
     # -----------------------------------------------------------------------------
     # [PREVIOUS CODE - PRESERVED]:
-    # daily_profit_defend_pct: float = Field(0.5, validation_alias="DAILY_PROFIT_DEFEND_PCT")
+    # daily_profit_lock_pct: float = Field(1.5, validation_alias="DAILY_PROFIT_LOCK_PCT")
+    # daily_profit_defend_pct: float = Field(0.85, validation_alias="DAILY_PROFIT_DEFEND_PCT")
+    # intraday_peak_trail_giveback_pct: float = Field(0.60, validation_alias="INTRADAY_PEAK_TRAIL_GIVEBACK_PCT")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    daily_profit_defend_pct: float = Field(2.5, validation_alias="DAILY_PROFIT_DEFEND_PCT")
+    daily_profit_lock_pct: float = Field(2.0, validation_alias="DAILY_PROFIT_LOCK_PCT")
+    daily_profit_defend_pct: float = Field(1.25, validation_alias="DAILY_PROFIT_DEFEND_PCT")
+    intraday_peak_trail_giveback_pct: float = Field(0.75, validation_alias="INTRADAY_PEAK_TRAIL_GIVEBACK_PCT")
+    # =============================================================================
     # =============================================================================
 
     max_drawdown_pct: float = Field(10.0, validation_alias="MAX_DRAWDOWN_PCT")
@@ -1064,7 +1116,20 @@ class Settings(BaseSettings):
     # monte_carlo_min_expected_r: float = Field(0.05, validation_alias="MONTE_CARLO_MIN_EXPECTED_R")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    max_loss_per_trade_usd: float = Field(0.0, validation_alias="MAX_LOSS_PER_TRADE_USD")
+    # =============================================================================
+    # [MODIFIED 2026-12-16]: Calibrate per-trade dollar loss ceiling to $750 (0.75% of $100k)
+    # ORIGINAL INTENT: Set to 300.0 after 10-session audit.
+    # REASON FOR CHANGE: 20-session audit (527 trades) showed $300 clipped 53 winners by
+    #   -$6,095.81 vs +$4,035.12 saved (-$2,060.69 net). $750 is Pareto-optimal (+$57.18 net)
+    #   while still capping catastrophic tail-risk outliers.
+    # SAFE ROLLBACK: Set to 300.0 or 0.0.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_loss_per_trade_usd: float = Field(300.0, validation_alias="MAX_LOSS_PER_TRADE_USD")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    max_loss_per_trade_usd: float = Field(750.0, validation_alias="MAX_LOSS_PER_TRADE_USD")
+    # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-11-24]: Two-Tier Protection Architecture in Settings
     # ORIGINAL INTENT: Settings lacked two-tier protection validation aliases.

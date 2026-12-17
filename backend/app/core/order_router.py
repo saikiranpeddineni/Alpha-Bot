@@ -28,13 +28,33 @@ from app.core.domain import (
 class TradingEngineOrderRouterMixin:
     """Order routing, manual order entry, and guarded close execution mixin for TradingEngine."""
 
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Forward Explicit full_exit Flag Through Close Guard (RC-3)
+    # ORIGINAL INTENT: _close_position_guarded accepted (symbol, reason, qty, strategy)
+    #   and relied on broker reason-string heuristics to infer partial vs full liquidation.
+    # REASON FOR CHANGE: Allow callers (PIS partial scale-out vs FULL_EXIT, SCALE_OUT_HALF)
+    #   to forward explicit full_exit intent without breaking signature-inspected mocks.
+    # SAFE ROLLBACK: Previous signature preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # async def _close_position_guarded(
+    #     self,
+    #     symbol: str,
+    #     reason: str,
+    #     qty: float | None = None,
+    #     strategy: str | None = None,
+    # ) -> bool:
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     async def _close_position_guarded(
         self,
         symbol: str,
         reason: str,
         qty: float | None = None,
         strategy: str | None = None,
+        full_exit: bool | None = None,
     ) -> bool:
+    # =============================================================================
         """Close a position once and report whether the broker accepted the close.
 
         ``True`` means a close order with a usable identifier was accepted by
@@ -72,12 +92,30 @@ class TradingEngineOrderRouterMixin:
             # Signature inspection (not try/except TypeError) so a TypeError
             # raised INSIDE broker logic can never silently convert a targeted
             # partial close into a full-position close.
+            # =============================================================================
+            # [MODIFIED 2026-12-17]: Forward full_exit when supported by broker signature (RC-3)
+            # ORIGINAL INTENT: Passed only reason, qty, strategy.
+            # REASON FOR CHANGE: Pass full_exit only when explicitly provided and supported.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # close_parameters = inspect.signature(self.broker.close_position).parameters
+            # close_kwargs: dict[str, Any] = {"reason": reason}
+            # if qty is not None and "qty" in close_parameters:
+            #     close_kwargs["qty"] = qty
+            # if strategy and "strategy" in close_parameters:
+            #     close_kwargs["strategy"] = strategy
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             close_parameters = inspect.signature(self.broker.close_position).parameters
             close_kwargs: dict[str, Any] = {"reason": reason}
             if qty is not None and "qty" in close_parameters:
                 close_kwargs["qty"] = qty
             if strategy and "strategy" in close_parameters:
                 close_kwargs["strategy"] = strategy
+            if full_exit is not None and "full_exit" in close_parameters:
+                close_kwargs["full_exit"] = full_exit
+            # =============================================================================
 
             order = await self.broker.close_position(symbol, **close_kwargs)
             if order is None:

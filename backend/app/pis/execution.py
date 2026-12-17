@@ -51,6 +51,24 @@ class PISExecutionAdapter:
 
         reason_str = ",".join([r.value for r in decision.reason_codes])
 
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Mark Explicit Partial Exit Intent on OrderRequest (RC-3)
+        # ORIGINAL INTENT: OrderRequest did not distinguish PARTIAL_EXIT vs FULL_EXIT.
+        # REASON FOR CHANGE: Propagate decision.action == ExitAction.PARTIAL_EXIT via
+        #   OrderRequest.is_partial so close_position never forces 100% liquidation on partials.
+        # SAFE ROLLBACK: Previous return preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return OrderRequest(
+        #     symbol=obs.symbol,
+        #     side=order_side,
+        #     order_type=OrderType.MARKET,
+        #     qty=qty_to_close,
+        #     strategy=f"PISDiscretionaryExit[{decision.lifecycle_state.value}]",
+        #     reason=f"PIS Exit Reason: {reason_str}",
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         return OrderRequest(
             symbol=obs.symbol,
             side=order_side,
@@ -58,4 +76,6 @@ class PISExecutionAdapter:
             qty=qty_to_close,
             strategy=f"PISDiscretionaryExit[{decision.lifecycle_state.value}]",
             reason=f"PIS Exit Reason: {reason_str}",
+            is_partial=(decision.action == ExitAction.PARTIAL_EXIT),
         )
+        # =============================================================================

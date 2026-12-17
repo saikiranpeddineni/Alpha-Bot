@@ -63,6 +63,20 @@ class BollingerBandSqueeze(Strategy):
         #   volatile_squeeze_pct=None, min_target_atr=0.0
         # [NEW CODE]:
         "min_minutes_since_open": 15,          # CR-04: need established VWAP range
+        # =============================================================================
+        # [MODIFIED 2026-12-16]: Restore afternoon window (16:00 ET) for BB Squeeze
+        # ORIGINAL INTENT: 10-session audit set end_time="14:00" after one TWLO loss (-$104.72).
+        # REASON FOR CHANGE: 20-session audit proved >=14:00 ET is bb_squeeze's highest-PnL
+        #   window (+$1,045.03, 62.5% WR, 43% of total strategy PnL). Preserving 16:00 keeps
+        #   the env-var/param hook without sacrificing profitable afternoon squeezes.
+        # SAFE ROLLBACK: Set end_time="14:00" or BB_SQUEEZE_END_TIME="14:00".
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "end_time": "14:00",
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "end_time": "16:00",
+        # =============================================================================
         "event_window_bars": EVENT_WINDOW_BARS,
         "breakout_buffer_atr": 0.2,            # CR-04: kill head-fake wick tags (must clear bb_upper + 0.2*ATR)
         "volatile_squeeze_pct": 0.10,          # CR-04: allow VOLATILE only if width_pct <= this extreme
@@ -123,12 +137,25 @@ class BollingerBandSqueeze(Strategy):
         if ctx.position is not None:
             return None
 
-        # Block the violently erratic opening auction
+        # Block the violently erratic opening auction and late-day EOD traps
+        import os
+        from datetime import time as dtime
         from zoneinfo import ZoneInfo
         now_et = ctx.now.astimezone(ZoneInfo("America/New_York"))
         mins_since_open = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
         if mins_since_open < p.get("min_minutes_since_open", 5):
             return None
+        # =============================================================================
+        # [ADDED 2026-12-16]: Enforce BB Squeeze afternoon entry cutoff (default 14:00 ET)
+        # ORIGINAL INTENT: Allowed new entries up to 15:59 ET without time to hit 2.5R/3.5%.
+        # REASON FOR CHANGE: Prevent late-session entries that bleed into EOD liquidation.
+        # SAFE ROLLBACK: Comment out the end_t check below or set BB_SQUEEZE_END_TIME="16:00".
+        end_time_str = os.environ.get("BB_SQUEEZE_END_TIME", str(p.get("end_time", "14:00")))
+        if end_time_str:
+            end_t = dtime.fromisoformat(end_time_str)
+            if now_et.time() > end_t:
+                return None
+        # =============================================================================
 
         lb = int(p["width_percentile_lookback"])
         if len(df) < lb + 5:

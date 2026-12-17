@@ -113,11 +113,31 @@ async def _paginate_orders(client: object, request: object, label: str = "get_or
     current_after = getattr(request, "after", None)
 
     while True:
-        paged_req = GetOrdersRequest(
-            status=getattr(request, "status", "all"),
-            after=current_after,
-            limit=page_size,
-        )
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Forward `nested` Flag in Paginated Order Sweeps (RC-2A)
+        # ORIGINAL INTENT: Built paged GetOrdersRequest without copying request.nested.
+        # REASON FOR CHANGE: poll_fills passed nested=True to capture OTO/bracket stop
+        #   and take-profit child legs, which _paginate_orders silently stripped out.
+        # SAFE ROLLBACK: Previous GetOrdersRequest instantiation preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # paged_req = GetOrdersRequest(
+        #     status=getattr(request, "status", "all"),
+        #     after=current_after,
+        #     limit=page_size,
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        req_kwargs: dict[str, Any] = {
+            "status": getattr(request, "status", "all"),
+            "after": current_after,
+            "limit": page_size,
+        }
+        nested_flag = getattr(request, "nested", None)
+        if nested_flag is not None:
+            req_kwargs["nested"] = nested_flag
+        paged_req = GetOrdersRequest(**req_kwargs)
+        # =============================================================================
         page = await _call(client.get_orders, paged_req, label=f"{label}/page{len(all_orders)//page_size + 1}")
         if not page:
             break
@@ -633,11 +653,11 @@ class AlpacaBroker(Broker):
                 rejection_reason = f"{req.reason} | rejected: {exc}"
                 if account_short_denied:
                     self._shorting_enabled = False
-                    self._shortable_cache[req.symbol.upper()] = False
+                    self._set_shortable_cached(req.symbol.upper(), False)
                     rejection_reason = f"SHORT_BORROW_UNAVAILABLE (account shorting denied) | {exc}"
                     applog.warning("broker.alpaca", f"SHORT_BORROW_UNAVAILABLE: account shorting disabled on {req.symbol}: {exc}")
                 elif asset_not_shortable:
-                    self._shortable_cache[req.symbol.upper()] = False
+                    self._set_shortable_cached(req.symbol.upper(), False)
                     rejection_reason = f"SHORT_BORROW_UNAVAILABLE ({req.symbol} not shortable/borrow unavailable) | {exc}"
                     applog.warning("broker.alpaca", f"SHORT_BORROW_UNAVAILABLE: {req.symbol} borrow unavailable: {exc}")
                 else:
@@ -719,20 +739,50 @@ class AlpacaBroker(Broker):
                 return None
             raise BrokerTimeoutError(f"Ambiguous query result for client ID {client_order_id}: {exc}") from exc
 
-    async def poll_fills(self) -> None:
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Expand poll_fills Parent Visibility Floor & Optional `since` (RC-2A)
+    # ORIGINAL INTENT: Anchored `after = cursor_ts - 15m` without a multi-day parent floor or
+    #   explicit recovery window parameter.
+    # REASON FOR CHANGE: When a parent bracket/OTO entry order was submitted more than 15m
+    #   before the last processed cursor, Alpaca's top-level `after` filter omitted the parent
+    #   and its nested child stop-loss/take-profit fill (causing missed stop fills & ghost lots).
+    #   Maintain at least a 2-day parent lookback floor and support explicit `since` for orphan recovery.
+    # SAFE ROLLBACK: Previous signature and cursor calculation preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # async def poll_fills(self) -> None:
+    #     from alpaca.trading.requests import GetOrdersRequest
+    #     from app.db.database import Database
+    #     db = Database.active()
+    #     after = datetime.now(UTC) - timedelta(days=30)
+    #     account_id = getattr(self, "account_id", None)
+    #     if db and account_id:
+    #         cursor_ts = db.get_fill_recovery_cursor_timestamp(self._broker_mode, account_id)
+    #         if cursor_ts is not None:
+    #             after = cursor_ts - timedelta(minutes=15)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    async def poll_fills(self, since: datetime | None = None) -> None:
         """Surface every cumulative execution watermark not durably processed yet."""
         from alpaca.trading.requests import GetOrdersRequest
 
         from app.db.database import Database
 
         db = Database.active()
-        # fix(#47): start recovery from the forward reconciliation cursor in DB if available
+        # fix(#47): keep 30-day default horizon; support explicit `since` or minimum 2-day parent floor
         after = datetime.now(UTC) - timedelta(days=30)
-        account_id = getattr(self, "account_id", None)
-        if db and account_id:
-            cursor_ts = db.get_fill_recovery_cursor_timestamp(self._broker_mode, account_id)
-            if cursor_ts is not None:
-                after = cursor_ts - timedelta(minutes=15)
+        if since is not None:
+            after = since if since.tzinfo is not None else since.replace(tzinfo=UTC)
+        else:
+            account_id = getattr(self, "account_id", None)
+            if db and account_id:
+                cursor_ts = db.get_fill_recovery_cursor_timestamp(self._broker_mode, account_id)
+                if cursor_ts is not None:
+                    if cursor_ts.tzinfo is None:
+                        cursor_ts = cursor_ts.replace(tzinfo=UTC)
+                    parent_floor = datetime.now(UTC) - timedelta(days=2)
+                    after = min(cursor_ts - timedelta(minutes=15), parent_floor)
+    # =============================================================================
 
 
         try:
@@ -872,6 +922,28 @@ class AlpacaBroker(Broker):
                 elif "limit" in order_type_str and parent_id:
                     reason = "take_profit"
             # =============================================================================
+            # [MODIFIED 2026-12-17]: Post-Restart DB Parent Strategy Attribution Fallback (RC-2A)
+            # ORIGINAL INTENT: Relied exclusively on volatile self._meta and self._order_parent_ids
+            #   for child stop-loss/take-profit strategy attribution.
+            # REASON FOR CHANGE: After a mid-session process restart, _meta lacks earlier entry
+            #   order IDs, mislabeling child bracket stop fills as "alpaca". Fall back to
+            #   _symbol_strategies and durable DB entry order history.
+            # SAFE ROLLBACK: Comment out the DB fallback block below.
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if strategy in ("alpaca", "unknown", ""):
+                sym_upper = str(getattr(o, "symbol", "")).upper()
+                sym_strat = self._symbol_strategies.get(sym_upper)
+                if sym_strat and sym_strat not in ("alpaca", "unknown", ""):
+                    strategy = sym_strat
+                elif db is not None and sym_upper and hasattr(db, "get_latest_entry_order_strategy"):
+                    try:
+                        db_strat = db.get_latest_entry_order_strategy(sym_upper, self._broker_mode)
+                        if db_strat and db_strat not in ("alpaca", "unknown", ""):
+                            strategy = db_strat
+                    except Exception:
+                        pass
+            # =============================================================================
 
             # fix(#44): incremental execution pricing from change in cumulative notional
             cum_avg_price = float(o.filled_avg_price or 0.0)
@@ -980,13 +1052,33 @@ class AlpacaBroker(Broker):
 
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Accept Explicit full_exit Parameter in close_position (RC-3)
+    # ORIGINAL INTENT: Had only (symbol, reason, qty, strategy), forcing regex guesswork
+    #   on reason strings to distinguish partial exits from split remnants.
+    # REASON FOR CHANGE: Honor explicit full_exit=False for PIS PARTIAL_EXIT / SCALE_OUT_HALF
+    #   while preserving full liquidation protection for legacy full exits and splits.
+    # SAFE ROLLBACK: Original signature preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # async def close_position(
+    #     self,
+    #     symbol: str,
+    #     reason: str = "manual close",
+    #     qty: float | None = None,
+    #     strategy: str | None = None,
+    # ) -> Order | None:
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     async def close_position(
         self,
         symbol: str,
         reason: str = "manual close",
         qty: float | None = None,
         strategy: str | None = None,
+        full_exit: bool | None = None,
     ) -> Order | None:
+    # =============================================================================
         if not reason or not reason.strip() or reason.strip().lower() in ("exit", "manual"):
             reason = "manual close"
         try:
@@ -1079,10 +1171,46 @@ class AlpacaBroker(Broker):
                 is_long = float(pos.qty) > 0
                 opposite_side = OrderSide.SELL if is_long else OrderSide.BUY
 
+                # =============================================================================
+                # [MODIFIED 2026-12-17]: Honor Explicit full_exit & Sanitize "PIS Exit Reason:" Prefix (RC-3)
+                # ORIGINAL INTENT: Matched `"exit"` in `reason.lower()`, which triggered on
+                #   every `"PIS Exit Reason: ..."` partial exit (e.g. CAUSAL_PEAK_REVERSAL)
+                #   because the word `"Exit"` was in the fixed PIS prefix.
+                # REASON FOR CHANGE: Respect explicit full_exit=False (partial market order of qty),
+                #   explicit full_exit=True (native full close_position), and for legacy full_exit=None
+                #   strip "pis exit reason:" prefix and honor partial PIS reason codes while keeping
+                #   PROTECTION_BREACH / "Momentum faded" full split-remnant liquidation safe.
+                # SAFE ROLLBACK: Previous keyword check preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # full_exit_keywords = ("exit", "stop", "eod", "flatten", "faded", "halt", "breach", "kill", "close", "reconciliation")
+                # reason_indicates_full = any(kw in (reason or "").lower() for kw in full_exit_keywords) and "scale_out" not in (reason or "").lower() and "partial" not in (reason or "").lower()
+                # if float(qty) >= (broker_qty - 1e-4) or reason_indicates_full:
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 full_exit_keywords = ("exit", "stop", "eod", "flatten", "faded", "halt", "breach", "kill", "close", "reconciliation")
-                reason_indicates_full = any(kw in (reason or "").lower() for kw in full_exit_keywords) and "scale_out" not in (reason or "").lower() and "partial" not in (reason or "").lower()
+                reason_lower = (reason or "").lower()
+                if full_exit is False:
+                    reason_indicates_full = False
+                elif full_exit is True:
+                    reason_indicates_full = True
+                else:
+                    sanitized_reason = reason_lower.replace("pis exit reason:", "").strip()
+                    partial_markers = (
+                        "scale_out",
+                        "partial",
+                        "floor_tag_runner",
+                        "profit_giveback_guard",
+                        "causal_peak_reversal",
+                        "distribution_detected",
+                    )
+                    reason_indicates_full = (
+                        any(kw in sanitized_reason for kw in full_exit_keywords)
+                        and not any(pk in sanitized_reason for pk in partial_markers)
+                    )
 
                 if float(qty) >= (broker_qty - 1e-4) or reason_indicates_full:
+                # =============================================================================
                     if abs(broker_qty - float(qty)) > 1e-4:
                         applog.warning(
                             "broker.alpaca",
@@ -1122,19 +1250,58 @@ class AlpacaBroker(Broker):
         except Exception as exc:  # noqa: BLE001
             applog.warning("broker.alpaca", f"close {symbol} failed: {exc}")
             return None
+    def _get_shortable_cached(self, sym: str) -> bool | None:
+        """Return cached shortability if within TTL (300s True, 60s False), else None."""
+        import time as _time
+        cache_ts = getattr(self, "_shortable_cache_ts", None)
+        if cache_ts is None:
+            cache_ts = {}
+            self._shortable_cache_ts = cache_ts
+        if sym in self._shortable_cache:
+            cached_val = self._shortable_cache[sym]
+            ttl = 300.0 if cached_val else 60.0
+            if (_time.monotonic() - cache_ts.get(sym, 0.0)) < ttl:
+                return cached_val
+        return None
+
+    def _set_shortable_cached(self, sym: str, val: bool) -> None:
+        """Store shortability and monotonic timestamp for TTL expiration."""
+        import time as _time
+        cache_ts = getattr(self, "_shortable_cache_ts", None)
+        if cache_ts is None:
+            cache_ts = {}
+            self._shortable_cache_ts = cache_ts
+        self._shortable_cache[sym] = val
+        cache_ts[sym] = _time.monotonic()
+
     async def is_shortable(self, symbol: str) -> bool:
         if self._shorting_enabled is False:
             return False
 
         sym = symbol.upper()
-        if sym in self._shortable_cache:
-            return self._shortable_cache[sym]
+        # =============================================================================
+        # [MODIFIED 2026-12-16]: TTL-bounded _shortable_cache (300s True / 60s False)
+        # ORIGINAL INTENT: Cached True permanently and never cached False, risking per-bar
+        #   REST API bursts on non-shortable tickers and stale True if HTB changes intraday.
+        # REASON FOR CHANGE: 1,731 "not shortable" rejections in logs; TTL caching prevents
+        #   REST spam while recovering from transient easy_to_borrow=False states within 60s.
+        # SAFE ROLLBACK: Restore `if sym in self._shortable_cache: return self._shortable_cache[sym]`.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if sym in self._shortable_cache:
+        #     return self._shortable_cache[sym]
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        cached = self._get_shortable_cached(sym)
+        if cached is not None:
+            return cached
+        # =============================================================================
 
         try:
             acct = await _call(self._client.get_account, label="get_account")
             self._shorting_enabled = bool(getattr(acct, "shorting_enabled", True))
             if not self._shorting_enabled:
-                self._shortable_cache[sym] = False
+                self._set_shortable_cached(sym, False)
                 return False
         except Exception as exc:
             if self._shorting_enabled is None:
@@ -1145,7 +1312,20 @@ class AlpacaBroker(Broker):
             asset = await _call(self._client.get_asset, sym, label=f"get_asset/{sym}")
             # Asset is shortable if Alpaca says it is shortable and easy to borrow
             shortable = bool(getattr(asset, "shortable", False) and getattr(asset, "easy_to_borrow", False))
-            self._shortable_cache[sym] = shortable
+            # =============================================================================
+            # [MODIFIED 2026-12-16]: Cache both True (300s TTL) and False (60s TTL)
+            # ORIGINAL INTENT: Cached only True indefinitely; False was never cached.
+            # REASON FOR CHANGE: Prevent per-bar REST API bursts on HTB symbols while allowing
+            #   60s re-checks for transient easy_to_borrow=False and 300s refresh on True.
+            # SAFE ROLLBACK: Previous block preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if shortable:
+            #     self._shortable_cache[sym] = True
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            self._set_shortable_cached(sym, shortable)
+            # =============================================================================
             return shortable
         except Exception as exc:
             applog.warning("broker.alpaca", f"Failed to check shortability for {sym}: {exc}")

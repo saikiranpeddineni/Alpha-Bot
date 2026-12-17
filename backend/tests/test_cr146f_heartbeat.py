@@ -513,6 +513,21 @@ def test_dynamic_recovery_and_latching(client):
 def test_vix_unavailable_defensive_risk_multiplier_sizing_propagation(client):
     engine = client.app.state.engine
     setup_healthy_mocks(engine)
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Isolate Risk Multiplier Propagation From $750 Loss Cap
+    # ORIGINAL INTENT: Verified risk_multiplier=0.50 halves qty_normal assuming
+    #   Settings().max_loss_per_trade_usd == 0.0 (unbounded per-trade risk %).
+    # REASON FOR CHANGE: Default max_loss_per_trade_usd=750.0 caps qty_normal from 200
+    #   down to 150 while qty_defensive stays 100, breaking qty_defensive == qty_normal // 2.
+    #   Disable max_loss_per_trade_usd explicitly in this unit test to isolate multiplier scaling.
+    # SAFE ROLLBACK: Comment out the max_loss_per_trade_usd override below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # (relied on Settings().max_loss_per_trade_usd == 0.0 default)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    engine.risk.config.max_loss_per_trade_usd = 0.0
+    # =============================================================================
     
     from app.risk.manager import AccountContext
     ctx = AccountContext(

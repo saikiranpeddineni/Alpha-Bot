@@ -279,6 +279,18 @@ class OrderRequest(BaseModel):
 
     omit_take_profit: bool = False
 
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Explicit Partial Exit Intent Flag on OrderRequest (RC-3)
+    # ORIGINAL INTENT: OrderRequest carried only qty and reason string without indicating
+    #   whether the exit was an explicit partial trim vs full liquidation.
+    # REASON FOR CHANGE: Downstream AlpacaBroker.close_position matched "exit" inside
+    #   "PIS Exit Reason: ..." and escalated partial trims (e.g. CRWD 50% -> 100%).
+    # SAFE ROLLBACK: Default False preserves legacy behavior; remove field to rollback.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    is_partial: bool = False
+    # =============================================================================
+
     client_order_id: str = Field(default_factory=new_id)
 
     strategy: str = "manual"

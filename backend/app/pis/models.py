@@ -83,6 +83,15 @@ class ReasonCode(str, Enum):
     TIER1_SOFT_TECHNICAL = "TIER1_SOFT_TECHNICAL"
     TIER2_CATASTROPHE_BREAKER = "TIER2_CATASTROPHE_BREAKER"
     # =============================================================================
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Dedicated ReasonCode for Per-Trade Dollar Peak Giveback Lock
+    # ORIGINAL INTENT: dollar_peak_lock_triggered reused fallback ReasonCode without tagging itself.
+    # REASON FOR CHANGE: Provide clear auditability and regression verification in PISDecision.
+    # SAFE ROLLBACK: Comment out DOLLAR_PEAK_LOCK member below.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    DOLLAR_PEAK_LOCK = "DOLLAR_PEAK_LOCK"
+    # =============================================================================
 
 
 @dataclass(frozen=True)
@@ -413,6 +422,26 @@ class PISConfig:
     profit_guard_pct_tier3: float = 0.30  # peak >= 2.0R
     profit_guard_min_giveback_atr_r: float = 0.75
     profit_guard_exit_ratio: float = 0.50
+    # =============================================================================
+    # [ADDED 2026-12-16]: Per-Trade Dollar Peak Giveback Lock ($250 arm / 50% retain)
+    # ORIGINAL INTENT: profit_guard_peak_r=1.80 left sub-1.8R large-dollar winners
+    #   (e.g. MUU +$314.90 -> +$52.02 on 2026-12-16) unprotected from 80%+ givebacks.
+    # REASON FOR CHANGE: Once a trade reaches >= $250 unrealized profit, lock at least
+    #   50% of its peak dollar gain via FULL_EXIT without halting other trades.
+    # SAFE ROLLBACK: Set dollar_peak_lock_arm_usd=0.0 to disable.
+    dollar_peak_lock_arm_usd: float = 250.0
+    dollar_peak_lock_retain_frac: float = 0.50
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Enforce Minimum Peak R Threshold on Dollar Peak Lock (RC-5)
+    # ORIGINAL INTENT: dollar_peak_lock_triggered had no minimum peak_r requirement, hijacking
+    #   normal sub-0.5R pullbacks on large notionals and beating R-based scale-outs.
+    # REASON FOR CHANGE: Require peak_r >= dollar_peak_lock_min_peak_r (0.50R) alongside $250
+    #   arming threshold so noise fluctuations never bypass thesis/R-based exit sequencing.
+    # SAFE ROLLBACK: Set dollar_peak_lock_min_peak_r=0.0.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    dollar_peak_lock_min_peak_r: float = 0.50
+    # =============================================================================
     weak_trend_scale_out_r: float = 1.80
     enable_doa_stagnation_harvest: bool = True
     doa_stagnation_bars: int = 15
