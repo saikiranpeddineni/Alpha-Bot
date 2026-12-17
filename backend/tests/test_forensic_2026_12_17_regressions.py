@@ -539,7 +539,19 @@ async def test_rc3_pis_partial_exit_submits_exact_partial_qty_not_full_close():
 
 
 def test_rc5_dollar_peak_lock_tags_reason_and_respects_min_r_and_partial_priority():
-    planner = ExitPlanner(PISConfig())
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Opt In Explicitly to Dollar Peak Lock (Default Now 0.0)
+    # ORIGINAL INTENT: Tested dollar_peak_lock behavior under default PISConfig().
+    # REASON FOR CHANGE: Default dollar_peak_lock_arm_usd changed to 0.0 after 1,818-trade
+    #   1m-bar replay proved $250 default choked 39-42 large winners (-$3,488 to -$4,095).
+    # SAFE ROLLBACK: Previous line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # planner = ExitPlanner(PISConfig())
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    planner = ExitPlanner(PISConfig(dollar_peak_lock_arm_usd=250.0))
+    # =============================================================================
     ts = datetime(2026, 12, 16, 15, 15, tzinfo=UTC)
     health = TradeHealth(overall=0.65, trend_score=0.6, momentum_score=0.5, volatility_score=0.6, volume_score=0.6)
     thesis = ThesisDrift(drift_score=0.2, adverse_excursion_r=0.1, stagnation_bars=2, is_degraded=False)

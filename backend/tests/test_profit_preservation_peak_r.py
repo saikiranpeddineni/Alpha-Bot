@@ -1,0 +1,203 @@
+"""Regression tests guaranteeing profitable trades are preserved and peak R is harvested."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from app.brokers.base import Fill
+from app.core.domain import OrderSide, Regime
+from app.pis.exit_planner import ExitPlanner
+from app.pis.models import (
+    ExitAction,
+    LifecycleState,
+    PISConfig,
+    PositionObservation,
+    ReasonCode,
+    ThesisDrift,
+    TradeHealth,
+)
+from app.pis.protection import AdaptiveProtectionPlanner
+from app.portfolio.tracker import PortfolioTracker
+from app.strategies.base import StrategyContext
+from app.strategies.bb_squeeze import BollingerBandSqueeze
+from app.strategies.pullback_rearm import PullbackRearm
+
+ET = ZoneInfo("America/New_York")
+
+
+def _make_obs(
+    symbol: str,
+    side: float,
+    qty: float,
+    entry: float,
+    curr: float,
+    init_stop: float,
+    r_mult: float,
+    atr: float = 0.50,
+    ts: datetime | None = None,
+) -> PositionObservation:
+    risk = abs(entry - init_stop)
+    return PositionObservation(
+        timestamp=ts or datetime(2026, 12, 17, 15, 30, tzinfo=UTC),
+        symbol=symbol,
+        side=side,
+        qty=qty,
+        entry_price=entry,
+        current_price=curr,
+        high=max(entry, curr) + 0.05,
+        low=min(entry, curr) - 0.05,
+        close=curr,
+        volume=50000.0,
+        atr=atr,
+        initial_stop=init_stop,
+        risk_per_share=risk,
+        current_stop=init_stop,
+        r_multiple=r_mult,
+    )
+
+
+def test_default_pis_config_disables_destructive_dollar_lock_and_enables_peak_r_harvest():
+    cfg = PISConfig()
+    cfg.validate()
+    assert cfg.dollar_peak_lock_arm_usd == 0.0
+    assert cfg.enable_peak_r_harvest is True
+    assert cfg.peak_r_harvest_arm_r == pytest.approx(1.00)
+    assert cfg.peak_r_harvest_start_frac == pytest.approx(0.65)
+    assert cfg.peak_r_harvest_end_frac == pytest.approx(0.75)
+    assert cfg.giveback_pct_runner == pytest.approx(0.25)
+    # Existing contracts remain untouched
+    assert cfg.breakeven_trigger_r == pytest.approx(0.80)
+    assert cfg.progressive_lock_trail_atr_mult >= 1.50
+    assert cfg.min_locked_r == pytest.approx(0.25)
+
+
+def test_high_notional_sub_1r_winner_not_choked_by_default_dollar_lock():
+    """NBIZ/IREN-style +$300 peak at 0.79R pulling back to 0.35R must NOT trigger DOLLAR_PEAK_LOCK."""
+    planner = ExitPlanner(PISConfig())
+    health = TradeHealth(trend_score=0.7, momentum_score=0.7, volatility_score=0.7, volume_score=0.7, overall=0.70)
+    thesis = ThesisDrift(drift_score=0.1, adverse_excursion_r=0.0, stagnation_bars=3, is_degraded=False)
+    obs = _make_obs(
+        symbol="NBIZ",
+        side=1.0,
+        qty=400.0,
+        entry=50.0,
+        curr=50.35,
+        init_stop=49.0,  # $400 risk; peak 0.79R = +$316 > $250
+        r_mult=0.35,
+    )
+    dec = planner.synthesize_decision(
+        obs=obs,
+        lifecycle=LifecycleState.VALIDATED,
+        health=health,
+        thesis=thesis,
+        runner_score=0.6,
+        is_runner=False,
+        target_stop=49.0,
+        peak_r=0.79,
+        trough_r=0.0,
+        history_len=10,
+    )
+    assert ReasonCode.DOLLAR_PEAK_LOCK not in dec.reason_codes
+    assert dec.action != ExitAction.FULL_EXIT
+
+
+def test_h3_peak_r_harvest_retains_65_to_75_pct_above_1r_for_long_and_short():
+    """Peak >= 1.00R harvests >= 65% ramping to 75% at 1.50R+, preserving 0.80R-0.99R breathing room."""
+    cfg = PISConfig()
+    prot = AdaptiveProtectionPlanner(cfg)
+    health = TradeHealth(trend_score=0.8, momentum_score=0.8, volatility_score=0.8, volume_score=0.8, overall=0.80)
+
+    # 1) Long at 1.00R peak (entry=100, stop=98, risk=2.0) -> >= 100 + 2 * 0.65 = 101.30
+    obs_long = _make_obs("AAPL", 1.0, 100.0, 100.0, 102.0, 98.0, r_mult=1.00, atr=0.50)
+    f_1r = prot.compute_protection_floor(obs_long, peak_r=1.00, health=health)
+    assert f_1r >= 101.30 - 1e-4
+
+    # 2) Long at 1.25R peak -> harvest frac = 0.70 -> >= 100 + 2 * 1.25 * 0.70 = 101.75
+    f_125 = prot.compute_protection_floor(obs_long, peak_r=1.25, health=health, previous_floor=f_1r)
+    assert f_125 >= 101.75 - 1e-4
+
+    # 3) Long at 2.00R peak -> harvest frac = 0.75 -> >= 100 + 2 * 2.00 * 0.75 = 103.00
+    obs_2r = _make_obs("AAPL", 1.0, 100.0, 100.0, 104.0, 98.0, r_mult=2.00, atr=0.50)
+    f_2r = prot.compute_protection_floor(obs_2r, peak_r=2.00, health=health, previous_floor=f_125)
+    assert f_2r >= 103.00 - 1e-4
+
+    # 4) Short at 1.50R peak (entry=100, stop=102, risk=2.0) -> <= 100 - 2 * 1.50 * 0.75 = 97.75
+    obs_short = _make_obs("NVDA", -1.0, 100.0, 100.0, 97.0, 102.0, r_mult=1.50, atr=0.50)
+    f_short = prot.compute_protection_floor(obs_short, peak_r=1.50, health=health)
+    assert f_short <= 97.75 + 1e-4
+
+    # 5) Sub-1.0R peak (0.90R) does NOT trigger 65% harvest lock (keeps noise breathing room)
+    f_sub = prot.compute_protection_floor(obs_long, peak_r=0.90, health=health)
+    assert f_sub < 100.0 + 2.0 * 0.90 * 0.65
+
+
+def test_bb_squeeze_custom_params_without_end_time_keeps_afternoon_window():
+    """Custom params lacking end_time must default to 16:00 ET, never silently 14:00 ET."""
+    strat = BollingerBandSqueeze(params={"width_percentile_lookback": 100})
+    assert strat.params["end_time"] == "16:00"
+
+    # Build a synthetic afternoon frame at 14:35 ET (inside >14:00 ET high-PF window)
+    # Remove end_time explicitly from params to verify fallback path too
+    strat.params.pop("end_time", None)
+    idx = pd.date_range("2026-12-16 12:30", periods=130, freq="min", tz=ET)
+    closes = np.linspace(100.0, 102.0, 130)
+    df = pd.DataFrame(
+        {
+            "open": closes - 0.05,
+            "high": closes + 0.1,
+            "low": closes - 0.1,
+            "close": closes,
+            "volume": np.full(130, 10000.0),
+            "bb_width": np.full(130, 0.005),
+            "bb_upper": closes + 0.05,
+            "bb_lower": closes - 0.05,
+            "atr14": np.full(130, 0.2),
+            "vol_z": np.full(130, 2.0),
+            "vwap": closes - 0.5,
+            "ema20": closes - 0.2,
+            "ema50": closes - 0.6,
+        },
+        index=idx,
+    )
+    ctx = StrategyContext(
+        position=None,
+        equity=100000.0,
+        regime=Regime.TREND_UP,
+        now=idx[-1].to_pydatetime().astimezone(UTC),
+    )
+    # Verify fallback doesn't block 14:35 ET via end_time cutoff (source check + call safety)
+    import inspect
+    src = inspect.getsource(BollingerBandSqueeze.on_bar)
+    assert 'p.get("end_time", "16:00")' in src
+    _ = strat.on_bar(ctx, "AVGO", df)
+
+
+def test_pullback_rearm_preserves_short_vwap_slack_and_keeps_strict_long_filter():
+    import inspect
+    src = inspect.getsource(PullbackRearm.on_bar)
+    assert "long_aligned = ema20 > vwap and close > vwap and close > open_px" in src
+    assert "short_aligned = ema20 <= (vwap + 0.2 * atr) and close < vwap" in src
+
+
+def test_portfolio_tracker_persists_peak_r_on_closed_trades():
+    pt = PortfolioTracker()
+    t0 = datetime(2026, 12, 17, 15, 0, tzinfo=UTC)
+    pt.on_fill(
+        Fill(order_id="e1", symbol="MU", side=OrderSide.BUY, qty=100.0, price=100.0, strategy="orb", ts=t0),
+        initial_stop=98.0,
+    )
+    trade = pt.on_fill(
+        Fill(order_id="x1", symbol="MU", side=OrderSide.SELL, qty=100.0, price=102.0, strategy="orb", reason="stop_loss", ts=t0 + timedelta(minutes=15)),
+        peak_price=103.50,
+        trough_price=99.50,
+        initial_stop=98.0,
+    )
+    assert trade is not None
+    # risk = $2.00/sh, mfe = $3.50/sh -> peak_r = 1.75R
+    assert trade.peak_r == pytest.approx(1.75)
+    assert trade.r_multiple == pytest.approx(1.0)

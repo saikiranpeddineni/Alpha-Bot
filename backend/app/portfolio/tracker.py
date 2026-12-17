@@ -494,7 +494,20 @@ class PortfolioTracker:
                     not resolved_exit_reason.lower().startswith(_EXIT_VOCABULARY):
                 resolved_exit_reason = f"unspecified_exit:{lot.strategy or 'unknown'}"
 
-        trade = TradeRecord(symbol=symbol, side="long" if original_direction > 0 else "short", qty=lot.closing_qty, entry_price=round(lot.avg_price, 4), exit_price=round(avg_exit, 4), entry_at=lot.entry_ts, exit_at=fill.ts, pnl=round(pnl, 2), pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0, r_multiple=r_multiple, candidate_id=getattr(fill, "client_order_id", getattr(fill, "order_id", None)), initial_stop=round(lot.initial_stop_loss, 4) if lot.initial_stop_loss is not None else None, initial_risk=round(init_risk, 4) if init_risk is not None else None, strategy=lot.strategy, exit_reason=resolved_exit_reason, mfe=round(mfe_val, 4), mae=round(mae_val, 4), mfe_pct=round(mfe_pct, 4), mae_pct=round(mae_pct, 4), capture_efficiency=round(winner_cap, 4))
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Populate TradeRecord.peak_r From Computed mfe_r
+        # ORIGINAL INTENT: mfe_r was computed on line 441 but omitted from TradeRecord(...),
+        #   leaving peak_r=None on all 2,477/2,477 historical trades in alphadesk.db.
+        # REASON FOR CHANGE: Enable direct peak-R harvest auditing, telemetry, and UI visibility.
+        # SAFE ROLLBACK: Original line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # trade = TradeRecord(symbol=symbol, side="long" if original_direction > 0 else "short", qty=lot.closing_qty, entry_price=round(lot.avg_price, 4), exit_price=round(avg_exit, 4), entry_at=lot.entry_ts, exit_at=fill.ts, pnl=round(pnl, 2), pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0, r_multiple=r_multiple, candidate_id=getattr(fill, "client_order_id", getattr(fill, "order_id", None)), initial_stop=round(lot.initial_stop_loss, 4) if lot.initial_stop_loss is not None else None, initial_risk=round(init_risk, 4) if init_risk is not None else None, strategy=lot.strategy, exit_reason=resolved_exit_reason, mfe=round(mfe_val, 4), mae=round(mae_val, 4), mfe_pct=round(mfe_pct, 4), mae_pct=round(mae_pct, 4), capture_efficiency=round(winner_cap, 4))
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        peak_r_val = round(mfe_r, 4) if (init_risk and init_risk > 0) else None
+        trade = TradeRecord(symbol=symbol, side="long" if original_direction > 0 else "short", qty=lot.closing_qty, entry_price=round(lot.avg_price, 4), exit_price=round(avg_exit, 4), entry_at=lot.entry_ts, exit_at=fill.ts, pnl=round(pnl, 2), pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0, r_multiple=r_multiple, peak_r=peak_r_val, candidate_id=getattr(fill, "client_order_id", getattr(fill, "order_id", None)), initial_stop=round(lot.initial_stop_loss, 4) if lot.initial_stop_loss is not None else None, initial_risk=round(init_risk, 4) if init_risk is not None else None, strategy=lot.strategy, exit_reason=resolved_exit_reason, mfe=round(mfe_val, 4), mae=round(mae_val, 4), mfe_pct=round(mfe_pct, 4), mae_pct=round(mae_pct, 4), capture_efficiency=round(winner_cap, 4))
+        # =============================================================================
         # =============================================================================
         del self._lots[symbol]
         self.trades.append(trade)

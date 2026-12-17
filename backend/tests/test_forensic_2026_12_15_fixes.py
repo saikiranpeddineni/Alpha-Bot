@@ -270,8 +270,21 @@ def test_intraday_peak_trailing_defend_floor_calculation():
 
 
 def test_per_trade_dollar_peak_lock_exits_at_50pct_of_250_plus_peak():
-    """Verify MUU-style +$314.90 winner exits FULL_EXIT if it pulls back below 50% ($157.45)."""
-    planner = ExitPlanner(PISConfig())
+    """Verify opt-in MUU-style +$314.90 winner exits FULL_EXIT if it pulls back below 50% ($157.45)."""
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Opt In Explicitly to Dollar Peak Lock (Default Now 0.0)
+    # ORIGINAL INTENT: Verified dollar_peak_lock_arm_usd=250.0 behavior using PISConfig().
+    # REASON FOR CHANGE: 1,818-trade 1m-bar replay showed default dollar_peak_lock_arm_usd=250.0
+    #   destroyed -$4,095.25 at 5 bps slip by choking 42 large winners; default is now 0.0
+    #   while explicit opt-in remains fully supported and tested here.
+    # SAFE ROLLBACK: Previous line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # planner = ExitPlanner(PISConfig())
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    planner = ExitPlanner(PISConfig(dollar_peak_lock_arm_usd=250.0))
+    # =============================================================================
     thesis = ThesisDrift(drift_score=0.1, adverse_excursion_r=0.0, is_degraded=False, stagnation_bars=3)
     health = TradeHealth(trend_score=0.7, momentum_score=0.7, volatility_score=0.7, volume_score=0.7, overall=0.70)
     # 1361 shares * $0.25 risk/sh = $340.25 risk; peak_r=0.9255 -> peak_usd = $314.90

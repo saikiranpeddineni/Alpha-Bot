@@ -219,8 +219,21 @@ class PullbackRearm(Strategy):
         # [PREVIOUS CODE - PRESERVED]:
         # short_aligned = ema20 <= (vwap + 0.2 * atr) and close < vwap
         # -----------------------------------------------------------------------------
+        # [MODIFIED 2026-12-17]: Restore Profitable Short Slack While Keeping Strict Long Filter
+        # ORIGINAL INTENT: 2026-12-16 comment cited poor LONG WR (29.4%, -$1,294.33), yet
+        #   symmetrically tightened shorts too.
+        # REASON FOR CHANGE: 1m-bar replay across all pullback_rearm trades proved strict long
+        #   filtering blocked 23 losing longs (-$523.46, GOOD), whereas strict short filtering
+        #   blocked 30 PROFITABLE shorts (+$638.52, BAD). Last 20 sessions shorts had 62.1% WR
+        #   (+$623.20, PF 1.39). Restoring short slack preserves winning shorts without re-admitting
+        #   losing dead-cat long bounces.
+        # SAFE ROLLBACK: Re-enable `ema20 < vwap and close < vwap and close < open_px` below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # short_aligned = ema20 < vwap and close < vwap and close < open_px
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        short_aligned = ema20 < vwap and close < vwap and close < open_px
+        short_aligned = ema20 <= (vwap + 0.2 * atr) and close < vwap
         # =============================================================================
         if ctx.daily_sma20 is not None and close > ctx.daily_sma20:
             short_aligned = False

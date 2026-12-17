@@ -150,7 +150,20 @@ class BollingerBandSqueeze(Strategy):
         # ORIGINAL INTENT: Allowed new entries up to 15:59 ET without time to hit 2.5R/3.5%.
         # REASON FOR CHANGE: Prevent late-session entries that bleed into EOD liquidation.
         # SAFE ROLLBACK: Comment out the end_t check below or set BB_SQUEEZE_END_TIME="16:00".
-        end_time_str = os.environ.get("BB_SQUEEZE_END_TIME", str(p.get("end_time", "14:00")))
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Align p.get("end_time") Fallback With "16:00" Default
+        # ORIGINAL INTENT: default_params restored "end_time": "16:00", but this fallback
+        #   still defaulted to "14:00" if a caller supplied custom params without end_time.
+        # REASON FOR CHANGE: >14:00 ET is bb_squeeze's highest-PF window (+$1,392.49, PF 13.99
+        #   since Nov 1; +$1,075.15, PF 2.37 all-time). Prevent silent fallback cutoff.
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # end_time_str = os.environ.get("BB_SQUEEZE_END_TIME", str(p.get("end_time", "14:00")))
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        end_time_str = os.environ.get("BB_SQUEEZE_END_TIME", str(p.get("end_time", "16:00")))
+        # =============================================================================
         if end_time_str:
             end_t = dtime.fromisoformat(end_time_str)
             if now_et.time() > end_t:

@@ -220,8 +220,33 @@ class AdaptiveProtectionPlanner:
                 # is slack (frac target binds); on noisy names it forces patience.
                 trail_cap = peak_r - getattr(self.config, "progressive_lock_trail_atr_mult", 1.0) * atr_r
                 locked_r = min(frac_target, max(self.config.min_locked_r, trail_cap))
+                # =============================================================================
+                # [MODIFIED 2026-12-17]: H3 Peak-R Harvest Floor (1.00R: 65% -> 1.50R: 75%)
+                # ORIGINAL INTENT: Below activation_mfe_r (1.50R), `if peak_r >= 1.00:` only
+                #   floored locked_r at min_locked_r (0.25R), letting 1.00R-1.49R peaks give
+                #   back 51%-75% of earned profit (LAST20 capture only 49.0%).
+                # REASON FOR CHANGE: 1,818-trade OOS 1-min replay proved keeping 0.80R/1.50 ATR
+                #   breathing room below 1.00R while harvesting 65%->75% of peak_r once >= 1.00R
+                #   adds +$4,455.58 at 5 bps (+$7,468.33 at 0 bps) across all 3 chronological splits
+                #   and improves/preserves all 8 strategies (vs -$1,517 for flat $250 dollar lock).
+                # SAFE ROLLBACK: Set enable_peak_r_harvest=False in PISConfig; original below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if peak_r >= 1.00:
+                #     locked_r = max(locked_r, self.config.min_locked_r, 0.05)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 if peak_r >= 1.00:
                     locked_r = max(locked_r, self.config.min_locked_r, 0.05)
+                harvest_arm_r = float(getattr(self.config, "peak_r_harvest_arm_r", 1.00) or 1.00)
+                if bool(getattr(self.config, "enable_peak_r_harvest", True)) and peak_r >= harvest_arm_r:
+                    harvest_start = float(getattr(self.config, "peak_r_harvest_start_frac", 0.65) or 0.65)
+                    harvest_end = float(getattr(self.config, "peak_r_harvest_end_frac", 0.75) or 0.75)
+                    h_span = max(activation_r - harvest_arm_r, 1e-6)
+                    h_prog = min(1.0, max(0.0, (peak_r - harvest_arm_r) / h_span))
+                    h_frac = harvest_start + (harvest_end - harvest_start) * h_prog
+                    locked_r = max(locked_r, peak_r * h_frac)
+                # =============================================================================
                 candidate_floor = entry + side * locked_r * risk
             else:
                 # Below breakeven trigger: cleanly maintain initial stop loss or previous floor
@@ -292,8 +317,26 @@ class AdaptiveProtectionPlanner:
 
             giveback_allowance_r = max(dynamic_min_breathing, min(dynamic_atr_buffer, peak_r * giveback_pct))
             locked_r = max(self.config.min_locked_r, peak_r - giveback_allowance_r)
+            # =============================================================================
+            # [MODIFIED 2026-12-17]: Enforce H3 Peak-R Harvest Floor Post-Activation (>= 1.50R)
+            # ORIGINAL INTENT: Post-activation maturing/runner lock used giveback_pct minus
+            #   buffers floored only at min_locked_r (0.25R) / 0.05R.
+            # REASON FOR CHANGE: Guarantees >= 75% (peak_r_harvest_end_frac) retention of
+            #   peak_r once peak_r >= activation_mfe_r (1.50R), raising >=1.0R capture to 60.9%.
+            # SAFE ROLLBACK: Set enable_peak_r_harvest=False in PISConfig; original below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if peak_r >= 1.00:
+            #     locked_r = max(locked_r, self.config.min_locked_r, 0.05)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if peak_r >= 1.00:
                 locked_r = max(locked_r, self.config.min_locked_r, 0.05)
+            harvest_arm_r = float(getattr(self.config, "peak_r_harvest_arm_r", 1.00) or 1.00)
+            if bool(getattr(self.config, "enable_peak_r_harvest", True)) and peak_r >= harvest_arm_r:
+                harvest_end = float(getattr(self.config, "peak_r_harvest_end_frac", 0.75) or 0.75)
+                locked_r = max(locked_r, peak_r * harvest_end)
+            # =============================================================================
 
             # Raw desired floor from R-multiple locking
             desired_floor = entry + side * locked_r * risk

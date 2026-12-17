@@ -284,7 +284,20 @@ class PISConfig:
     # [NEW CODE]:
     runner_qualification_r: float = 2.0
     # =============================================================================
-    giveback_pct_runner: float = 0.35
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Tighten Runner Giveback to 25% & Enable H3 Peak-R Harvest
+    # ORIGINAL INTENT: giveback_pct_runner=0.35 gave back up to 35% on >=2.0R winners.
+    # REASON FOR CHANGE: 1,818-trade / 1m-bar replay showed giveback_pct_runner=0.25 paired
+    #   with 1.00R->1.50R peak-R harvest (0.65->0.75) lifts >=1.0R capture from 53.7% to 60.9%
+    #   (+$6,591.45 at 0 bps / +$5,972.70 at 5 bps vs ba1530f CUR across all 3 OOS splits).
+    # SAFE ROLLBACK: Previous line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # giveback_pct_runner: float = 0.35
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    giveback_pct_runner: float = 0.25
+    # =============================================================================
     giveback_pct_hyper_runner_min: float = 0.10
     hyper_runner_decay_rate: float = 0.05
     giveback_pct_maturing: float = 0.25
@@ -429,7 +442,28 @@ class PISConfig:
     # REASON FOR CHANGE: Once a trade reaches >= $250 unrealized profit, lock at least
     #   50% of its peak dollar gain via FULL_EXIT without halting other trades.
     # SAFE ROLLBACK: Set dollar_peak_lock_arm_usd=0.0 to disable.
-    dollar_peak_lock_arm_usd: float = 250.0
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Disable Flat Dollar Peak Lock Default (0.0) & Add Peak-R Harvest
+    # ORIGINAL INTENT: dollar_peak_lock_arm_usd=250.0 exited 100% of any unscaled trade peaking
+    #   >= $250 (>= 0.50R) on a 50% pullback, to guard against MUU-style givebacks.
+    # REASON FOR CHANGE: Empirical 1,818-trade 1-minute bar replay proved $250 dollar_peak_lock
+    #   DESTROYED -$3,487.66 (0 bps) / -$4,095.25 (5 bps), choking 39-42 large winners
+    #   (NBIZ -$594, IREN -$523/-$442, BABA -$467, NVD -$412, CHWY -$307, RIOT -$296, ANT -$275).
+    #   Replacing it with R-based H3 peak-R harvest (1.00R: 65% -> 1.50R: 75%) keeps sub-1.0R
+    #   breathing room intact while lifting >=1.0R capture from 53.7% to 60.9% (+$5,972.70 vs CUR).
+    #   Field remains configurable for explicit opt-in use.
+    # SAFE ROLLBACK: Set dollar_peak_lock_arm_usd=250.0 and enable_peak_r_harvest=False.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # dollar_peak_lock_arm_usd: float = 250.0
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    dollar_peak_lock_arm_usd: float = 0.0
+    enable_peak_r_harvest: bool = True
+    peak_r_harvest_arm_r: float = 1.00
+    peak_r_harvest_start_frac: float = 0.65
+    peak_r_harvest_end_frac: float = 0.75
+    # =============================================================================
     dollar_peak_lock_retain_frac: float = 0.50
     # =============================================================================
     # [MODIFIED 2026-12-17]: Enforce Minimum Peak R Threshold on Dollar Peak Lock (RC-5)

@@ -100,7 +100,21 @@ def test_giveback_guard_banks_partial_while_green() -> None:
     # config = PISConfig(scale_out_target_r=2.0)
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    config = PISConfig(scale_out_target_r=2.0, profit_guard_peak_r=1.0)
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Isolate PROFIT_GIVEBACK_GUARD From H3 0.65R Harvest Floor
+    # ORIGINAL INTENT: Verified PROFIT_GIVEBACK_GUARD at +1.0R peak falling to +0.35R.
+    # REASON FOR CHANGE: With H3 peak-R harvest enabled (0.65R floor at +1.00R peak),
+    #   falling to +0.35R correctly triggers FLOOR_TAG_RUNNER protection first (earlier
+    #   harvest at +0.65R). Disable enable_peak_r_harvest in this unit test to isolate
+    #   the giveback-guard branch cleanly.
+    # SAFE ROLLBACK: Previous line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # config = PISConfig(scale_out_target_r=2.0, profit_guard_peak_r=1.0)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    config = PISConfig(scale_out_target_r=2.0, profit_guard_peak_r=1.0, enable_peak_r_harvest=False)
+    # =============================================================================
     # =============================================================================
     brain = PositionBrain("TEST", _obs(100.0), config)
 
