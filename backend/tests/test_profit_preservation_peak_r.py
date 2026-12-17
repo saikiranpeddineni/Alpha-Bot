@@ -301,3 +301,28 @@ def test_inverse_etf_regime_matrix_polarity_allows_trend_down_long_and_blocks_tr
 
     _, rej_down_short = pipe.process("SOXS", df, [short_sig], Regime.TREND_DOWN)
     assert any("RegimeMatrix: short entries suppressed" in r for _, r in rej_down_short)
+
+
+@pytest.mark.asyncio
+async def test_scanner_honors_higher_min_price_during_market_hours():
+    """Stage 1 enforces at least $5.00 default AND honors stricter cfg.min_price (e.g. $10)."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    from app.config import RiskConfig
+    from app.core.scanner import MarketScanner
+
+    now_rth = datetime(2026, 12, 17, 15, 0, tzinfo=UTC)  # 10:00 AM ET
+    idx = pd.date_range(end=now_rth, periods=15, freq="D", tz="UTC")
+    df8 = pd.DataFrame({
+        "open": np.full(15, 8.0), "high": np.full(15, 8.5), "low": np.full(15, 7.5),
+        "close": np.full(15, 8.0), "volume": np.full(15, 5_000_000.0),
+    }, index=idx)
+    dm = MagicMock()
+    dm.multi_history = AsyncMock(return_value={})
+    dm.history = AsyncMock(return_value=df8)
+    dm.provider = SimpleNamespace(__class__=SimpleNamespace(__name__="AlpacaDataProvider"))
+
+    scanner = MarketScanner(dm, ["SPY"], risk_config=RiskConfig(min_price=10.0, min_avg_dollar_volume=1_000_000.0))
+    cands = await scanner._stage1_prefilter_parallel(as_of=now_rth, symbols=["MSFT"])
+    assert len(cands) == 0
+    assert scanner._last_stage1_rejections.get("PRICE_FILTER", 0) == 1

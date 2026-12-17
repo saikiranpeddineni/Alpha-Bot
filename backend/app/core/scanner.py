@@ -421,8 +421,25 @@ class MarketScanner:
                     #     return None
                     # -----------------------------------------------------------------------------
                     # [NEW CODE]:
+                    # =============================================================================
+                    # [MODIFIED 2026-12-17]: Preserve Higher Configured min_price Alongside $5 Floor
+                    # ORIGINAL INTENT: Hardcoded 5.0 for non-benchmark symbols to raise the $0.50
+                    #   default floor up to $5.00.
+                    # REASON FOR CHANGE: Setting effective_min_price = 5.0 silently downgraded
+                    #   higher configured floors (e.g. RiskConfig(min_price=10.0) in
+                    #   test_pool_screener_filtering) to $5.00 during regular market hours when
+                    #   intraday RVOL amplification cleared LIQUIDITY_FILTER. Taking max(5.0,
+                    #   cfg.min_price) enforces the $5.00 penny floor AND honors stricter configs.
+                    # SAFE ROLLBACK: Previous line preserved below as comment.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # effective_min_price = 5.0 if symbol not in benchmark_exempt else getattr(cfg, "min_price", 0.5)
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     benchmark_exempt = {"SPY", "QQQ", "IWM", "DIA"}
-                    effective_min_price = 5.0 if symbol not in benchmark_exempt else getattr(cfg, "min_price", 0.5)
+                    cfg_min_price = float(getattr(cfg, "min_price", 0.5) or 0.5)
+                    effective_min_price = max(5.0, cfg_min_price) if symbol not in benchmark_exempt else cfg_min_price
+                    # =============================================================================
                     record["filter_price"] = {
                         "actual": price,
                         "min": effective_min_price,
