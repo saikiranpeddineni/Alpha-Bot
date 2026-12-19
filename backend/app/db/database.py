@@ -446,14 +446,62 @@ class Database:
                 s.delete(row)
                 s.commit()
 
-    def get_latest_entry_order_payload(self, symbol: str, mode: str) -> dict | None:
+    # =============================================================================
+    # [MODIFIED 2026-12-19]: Harden Strategy Ownership Lookup Against Close Orders (RC-3)
+    # ORIGINAL INTENT: Filtered only non_owning_strategies={"emergency_protection"}
+    #   and leg != "entry" when restoring position ownership.
+    # REASON FOR CHANGE: Historical or mis-tagged SELL close orders (e.g. Dec 18 QQQ
+    #   69002028 ad-close-QQQ, leg="entry", strategy="PISDiscretionaryExit[VALIDATED]")
+    #   hijacked owning strategy on restart/reconciliation. Filter exit strategy prefixes,
+    #   close client_order_id prefixes, close position_intent, and optional expected_side.
+    # SAFE ROLLBACK: Previous implementation preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def get_latest_entry_order_payload(self, symbol: str, mode: str) -> dict | None:
+    #     symbol = symbol.upper()
+    #     non_owning_strategies = {"emergency_protection"}
+    #     with self._session() as s:
+    #         stmt = select(OrderRow).where(OrderRow.mode == mode).order_by(OrderRow.ts.desc())
+    #         for row in s.scalars(stmt):
+    #             try:
+    #                 payload = json.loads(row.payload)
+    #                 if str(payload.get("symbol", "")).upper() != symbol:
+    #                     continue
+    #                 strategy = str(payload.get("strategy") or "").strip()
+    #                 leg = str(payload.get("leg") or "entry").lower()
+    #                 if strategy in non_owning_strategies or leg != "entry":
+    #                     continue
+    #                 return payload
+    #             except Exception:
+    #                 pass
+    #     return None
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    def get_latest_entry_order_payload(
+        self, symbol: str, mode: str, expected_side: str | None = None
+    ) -> dict | None:
         """Return the newest true entry order for an active position.
 
-        Protective/recovery orders are operational children of an existing position;
-        they must never become the position's owning strategy on restart.
+        Protective/recovery/exit orders are operational children of an existing
+        position; they must never become the position's owning strategy on restart.
         """
         symbol = symbol.upper()
         non_owning_strategies = {"emergency_protection"}
+        non_owning_prefixes = (
+            "pisdiscretionaryexit",
+            "pis exit",
+            "pis_protection",
+            "emergency_protection",
+            "manual_close",
+            "eod",
+            "orphan_broker_reconciliation",
+            "broker fill",
+            "stop_loss",
+            "take_profit",
+            "flatten",
+        )
+        close_cid_prefixes = ("ad-close-", "close-", "eod-", "flatten-")
+        want_side = expected_side.lower().split(".")[-1] if expected_side else None
         with self._session() as s:
             stmt = select(OrderRow).where(OrderRow.mode == mode).order_by(OrderRow.ts.desc())
             for row in s.scalars(stmt):
@@ -462,13 +510,26 @@ class Database:
                     if str(payload.get("symbol", "")).upper() != symbol:
                         continue
                     strategy = str(payload.get("strategy") or "").strip()
+                    strat_lower = strategy.lower()
                     leg = str(payload.get("leg") or "entry").lower()
-                    if strategy in non_owning_strategies or leg != "entry":
+                    cid_lower = str(payload.get("client_order_id") or "").lower()
+                    intent_str = str(payload.get("position_intent") or "").split(".")[-1].lower()
+                    side_str = str(payload.get("side") or "").split(".")[-1].lower()
+                    if (
+                        strategy in non_owning_strategies
+                        or strat_lower.startswith(non_owning_prefixes)
+                        or leg != "entry"
+                        or cid_lower.startswith(close_cid_prefixes)
+                        or intent_str in {"sell_to_close", "buy_to_close"}
+                    ):
+                        continue
+                    if want_side and side_str and side_str != want_side:
                         continue
                     return payload
                 except Exception:
                     pass
         return None
+    # =============================================================================
 
     def get_latest_entry_order_strategy(self, symbol: str, mode: str) -> str | None:
         payload = self.get_latest_entry_order_payload(symbol, mode)

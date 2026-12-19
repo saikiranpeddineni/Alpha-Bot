@@ -1745,11 +1745,28 @@ class RiskManager:
 
                 applog.info("risk", f"Explicit scanner asset {symbol}: scaling risk by {scanner_mult:.2f} to {effective_risk_pct:.4f}%")
 
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Align legacy_dynamic Risk Scale to 0.50x (RC-5B)
+            # ORIGINAL INTENT: Scaled legacy dynamic symbols (discovery_source=None, outside
+            #   core_watchlist) by 0.75x while unscored explicit_scanner assets got 0.50x.
+            # REASON FOR CHANGE: On Dec 18, WOLF scaled at 0.50x (0.75% -> 0.5625%) when
+            #   tagged as an explicit scanner asset (21:23/21:35), then jumped UP to 0.75x
+            #   (1.125% -> 0.8438%) at 22:32 after dropping out of explicit scanner tagging.
+            #   Unscored non-core assets must not receive a 1.5x risk boost.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # elif legacy_dynamic:
+            #     effective_risk_pct *= 0.75
+            #     applog.info("risk", f"Legacy dynamic asset {symbol}: scaling risk by 0.75 to {effective_risk_pct:.4f}%")
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             elif legacy_dynamic:
 
-                effective_risk_pct *= 0.75
+                effective_risk_pct *= 0.50
 
-                applog.info("risk", f"Legacy dynamic asset {symbol}: scaling risk by 0.75 to {effective_risk_pct:.4f}%")
+                applog.info("risk", f"Legacy dynamic asset {symbol}: scaling risk by 0.50 to {effective_risk_pct:.4f}%")
+            # =============================================================================
 
 
 
@@ -1921,23 +1938,78 @@ class RiskManager:
 
         # [NEW CODE]:
 
+        # =============================================================================
+        # [MODIFIED 2026-12-19]: Enforce Buying-Power Reserve & Gross Leverage Cap (RC-5A)
+        # ORIGINAL INTENT: Used full available DTBP (0.90/0.75 cushion) with no reserve
+        #   and no account-level gross notional cap.
+        # REASON FOR CHANGE: Dec 18 reached -$102,268.61 cash (~2.0x gross exposure),
+        #   102x low-BP warnings, and SPY buy 26 rejection (40310000: BP $708.70).
+        #   Subtract min_buying_power_reserve from available BP and clamp new entries
+        #   to remaining max_gross_leverage * equity headroom.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # qty_after_notional = min(qty, int(max_notional / price))
+        # avail_bp = ctx.buying_power if ctx.buying_power > 0 else max(0.0, ctx.cash)
+        # if avail_bp > 0:
+        #     bp_cushion = 0.75 if signal.action == SignalAction.ENTER_SHORT else 0.90
+        #     qty_after_cash = min(qty_after_notional, int((avail_bp * bp_cushion) / price))
+        # elif signal.action == SignalAction.ENTER_LONG:
+        #     qty_after_cash = min(qty_after_notional, int((max(0.0, ctx.cash) * 0.90) / price))
+        # else:
+        #     qty_after_cash = qty_after_notional
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         qty_after_notional = min(qty, int(max_notional / price))
 
-        avail_bp = ctx.buying_power if ctx.buying_power > 0 else max(0.0, ctx.cash)
+        min_bp_reserve_raw = getattr(cfg, "min_buying_power_reserve", 0.0)
+        min_bp_reserve = (
+            float(min_bp_reserve_raw)
+            if isinstance(min_bp_reserve_raw, (int, float))
+            and not isinstance(min_bp_reserve_raw, bool)
+            and not hasattr(min_bp_reserve_raw, "_mock_return_value")
+            else 0.0
+        )
+        max_lev_raw = getattr(cfg, "max_gross_leverage", 4.0)
+        max_lev = (
+            float(max_lev_raw)
+            if isinstance(max_lev_raw, (int, float))
+            and not isinstance(max_lev_raw, bool)
+            and not hasattr(max_lev_raw, "_mock_return_value")
+            else 4.0
+        )
 
-        if avail_bp > 0:
+        raw_bp = ctx.buying_power if ctx.buying_power > 0 else max(0.0, ctx.cash)
+        avail_bp = max(0.0, raw_bp - min_bp_reserve) if raw_bp > 0 else 0.0
 
+        if raw_bp > 0:
             bp_cushion = 0.75 if signal.action == SignalAction.ENTER_SHORT else 0.90
-
             qty_after_cash = min(qty_after_notional, int((avail_bp * bp_cushion) / price))
-
         elif signal.action == SignalAction.ENTER_LONG:
-
-            qty_after_cash = min(qty_after_notional, int((max(0.0, ctx.cash) * 0.90) / price))
-
+            qty_after_cash = min(qty_after_notional, int((max(0.0, ctx.cash - min_bp_reserve) * 0.90) / price))
         else:
-
             qty_after_cash = qty_after_notional
+
+        eq_val = float(ctx.equity) if isinstance(getattr(ctx, "equity", None), (int, float)) and not isinstance(ctx.equity, bool) else 0.0
+        if eq_val > 0 and max_lev > 0 and signal.action in (SignalAction.ENTER_LONG, SignalAction.ENTER_SHORT):
+            positions_iter = getattr(ctx, "positions", None) or ()
+            current_gross = 0.0
+            for _pos in positions_iter:
+                _pq = getattr(_pos, "qty", 0.0)
+                _pm = getattr(_pos, "market_price", 0.0) or getattr(_pos, "avg_entry_price", 0.0)
+                if isinstance(_pq, (int, float)) and isinstance(_pm, (int, float)):
+                    current_gross += abs(float(_pq) * float(_pm))
+            gross_headroom = max(0.0, (eq_val * max_lev) - current_gross)
+            qty_after_leverage = int(gross_headroom / price)
+            if qty_after_leverage < qty_after_cash:
+                applog.info(
+                    "risk",
+                    f"{symbol}: gross leverage cap ({max_lev:.2f}x equity=${eq_val:,.0f}, "
+                    f"current_gross=${current_gross:,.0f}, headroom=${gross_headroom:,.0f}) "
+                    f"clamped qty {qty_after_cash} -> {qty_after_leverage}",
+                )
+                qty_after_cash = qty_after_leverage
+        # =============================================================================
 
         # =============================================================================
 

@@ -1914,17 +1914,47 @@ class TradingEngineEvaluationMixin:
 
                 )
 
+                # =============================================================================
+                # [MODIFIED 2026-12-19]: Avoid False Floor Rollback When Broker Position Already Flat (RC-4)
+                # ORIGINAL INTENT: Returned False immediately when no broker position existed,
+                #   causing callers to log "PIS floor rolled back" even though the stop had filled.
+                # REASON FOR CHANGE: On Dec 18 NVDA (2dc4612a), stop filled at 17:06:07.524 while
+                #   fill poll lagged until 17:06:17; engine logged "no open broker stop leg found"
+                #   and falsely rolled back the floor. Poll fills best-effort and return True when
+                #   broker confirms the position is flat.
+                # SAFE ROLLBACK: Previous lines preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if pos is None or not abs(float(getattr(pos, "qty", 0.0) or 0.0)) > 0:
+                #     applog.warning(
+                #         "engine.exit",
+                #         f"{symbol}: PIS stop floor {stop_price:.4f} not synchronized; no open broker stop leg found",
+                #     )
+                #     return False
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 if pos is None or not abs(float(getattr(pos, "qty", 0.0) or 0.0)) > 0:
-
-                    applog.warning(
-
+                    applog.info(
                         "engine.exit",
-
-                        f"{symbol}: PIS stop floor {stop_price:.4f} not synchronized; no open broker stop leg found",
-
+                        f"{symbol}: broker position already flat during stop sync ({stop_price:.4f}); polling fills instead of rolling back floor",
                     )
-
-                    return False
+                    if hasattr(broker, "poll_fills"):
+                        try:
+                            await broker.poll_fills()
+                        except Exception:
+                            pass
+                    drain_fn = getattr(self, "_drain_fills", None)
+                    if callable(drain_fn):
+                        try:
+                            import inspect as _inspect
+                            from app.core.domain import utcnow as _utcnow
+                            _res = drain_fn(_utcnow())
+                            if _inspect.isawaitable(_res):
+                                await _res
+                        except Exception:
+                            pass
+                    return True
+                # =============================================================================
 
                 if not hasattr(self, "_stop_leg_submit_ts") or not isinstance(self._stop_leg_submit_ts, dict):
 
@@ -2046,11 +2076,45 @@ class TradingEngineEvaluationMixin:
 
                     return True
 
+                # =============================================================================
+                # [MODIFIED 2026-12-19]: Poll Fills When Stop Replacement Returns FILLED (RC-4)
+                # ORIGINAL INTENT: Any non-None return from replace_exit_leg returned True.
+                # REASON FOR CHANGE: replace_exit_leg now returns OrderStatus.FILLED orders
+                #   instead of None when the stop fills mid-PATCH (Dec 18 NKE c3a4d97a).
+                #   Immediately poll/drain fills so the lot closes promptly without rolling back.
+                # SAFE ROLLBACK: Previous lines preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # replacement = await replace_exit_leg(str(order.id), stop_price=stop_price)
+                # if replacement is not None:
+                #     return True
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 replacement = await replace_exit_leg(str(order.id), stop_price=stop_price)
 
                 if replacement is not None:
-
+                    if getattr(replacement, "status", None) == OrderStatus.FILLED:
+                        applog.info(
+                            "engine.exit",
+                            f"{symbol}: protective stop replacement already FILLED at broker; triggering fill poll",
+                        )
+                        if hasattr(broker, "poll_fills"):
+                            try:
+                                await broker.poll_fills()
+                            except Exception:
+                                pass
+                        drain_fn = getattr(self, "_drain_fills", None)
+                        if callable(drain_fn):
+                            try:
+                                import inspect as _inspect
+                                from app.core.domain import utcnow as _utcnow
+                                _res = drain_fn(_utcnow())
+                                if _inspect.isawaitable(_res):
+                                    await _res
+                            except Exception:
+                                pass
                     return True
+                # =============================================================================
 
             applog.warning(
 

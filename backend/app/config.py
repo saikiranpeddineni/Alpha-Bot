@@ -549,6 +549,23 @@ class RiskConfig(BaseModel):
     tier1_loss_usd: float = Field(300.0, ge=0.0, le=100_000.0)
     tier2_loss_usd: float = Field(500.0, ge=0.0, le=100_000.0)
     # =============================================================================
+    # =============================================================================
+    # [MODIFIED 2026-12-19]: Gross Leverage Cap & Buying Power Reserve (RC-5A)
+    # ORIGINAL INTENT: Sizing used raw DTBP (4x margin) with only 0.90/0.75 cushions
+    #   and no account-level gross leverage cap or dollar buying-power reserve.
+    # REASON FOR CHANGE: Dec 18 hit -$102,268.61 cash (~2.0x gross exposure),
+    #   102x low-BP warnings, and SPY buy 26 rejection (40310000: BP $708.70).
+    #   Default 1.5x gross leverage + $2,500 BP reserve prevents over-leverage
+    #   and broker rejections while keeping healthy multi-position breadth.
+    # SAFE ROLLBACK: Set max_gross_leverage=4.0, min_buying_power_reserve=0.0.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # (none - new fields added)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    max_gross_leverage: float = Field(1.5, ge=0.5, le=4.0)
+    min_buying_power_reserve: float = Field(2500.0, ge=0.0, le=1_000_000.0)
+    # =============================================================================
     enable_native_bracket_targets: bool = Field(False)
     use_or_midpoint_stop: bool = Field(False)
     min_stop_range_pct: float = Field(25.0, ge=0.0, le=100.0)
@@ -1144,6 +1161,19 @@ class Settings(BaseSettings):
     enable_two_tier_protection: bool = Field(True, validation_alias="ENABLE_TWO_TIER_PROTECTION")
     tier1_loss_usd: float = Field(300.0, validation_alias="TIER1_LOSS_USD")
     tier2_loss_usd: float = Field(500.0, validation_alias="TIER2_LOSS_USD")
+    # =============================================================================
+    # =============================================================================
+    # [MODIFIED 2026-12-19]: Settings Aliases for Gross Leverage & BP Reserve (RC-5A)
+    # ORIGINAL INTENT: Settings lacked MAX_GROSS_LEVERAGE and MIN_BUYING_POWER_RESERVE.
+    # REASON FOR CHANGE: Forward both RC-5A guards cleanly through Settings.risk_config().
+    # SAFE ROLLBACK: Remove fields below (falls back to RiskConfig defaults).
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # (none - new fields added)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    max_gross_leverage: float = Field(1.5, validation_alias="MAX_GROSS_LEVERAGE")
+    min_buying_power_reserve: float = Field(2500.0, validation_alias="MIN_BUYING_POWER_RESERVE")
     # =============================================================================
 
     enable_native_bracket_targets: bool = Field(False, validation_alias="ENABLE_NATIVE_BRACKET_TARGETS")

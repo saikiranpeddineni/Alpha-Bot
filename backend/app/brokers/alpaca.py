@@ -507,10 +507,43 @@ class AlpacaBroker(Broker):
             # which then submits a duplicate stop and gets a held-quantity
             # rejection from Alpaca.
             leg = "stop"
+        # =============================================================================
+        # [MODIFIED 2026-12-19]: Tag Simple Close/Exit Orders as leg="exit" (RC-3)
+        # ORIGINAL INTENT: Defaulted every simple non-stop order to leg="entry".
+        # REASON FOR CHANGE: On Dec 18 QQQ (69002028, ad-close-QQQ-6ab6d42b88ae), a
+        #   simple market SELL discretionary close was tagged leg="entry" with
+        #   strategy="PISDiscretionaryExit[VALIDATED]", hijacking strategy ownership
+        #   during lot reconstruction. Check position_intent, client_order_id prefix,
+        #   and exit strategy names while preserving short entries as leg="entry".
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # elif is_group_parent:
+        #     leg = "entry"
+        # else:
+        #     leg = "entry"
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         elif is_group_parent:
             leg = "entry"
         else:
-            leg = "entry"
+            cid_lower = str(getattr(o, "client_order_id", "") or "").lower()
+            strat_lower = str(strategy or "").strip().lower()
+            intent_str = str(getattr(o, "position_intent", "") or "").split(".")[-1].lower()
+            is_close_intent = intent_str in {"sell_to_close", "buy_to_close"}
+            is_exit_cid = cid_lower.startswith(("ad-close-", "close-", "eod-", "flatten-"))
+            is_exit_strat = strat_lower.startswith((
+                "pisdiscretionaryexit",
+                "pis exit",
+                "pis_protection",
+                "emergency_protection",
+                "manual_close",
+                "eod",
+                "orphan_broker_reconciliation",
+                "broker fill",
+            ))
+            leg = "exit" if (is_close_intent or is_exit_cid or is_exit_strat) else "entry"
+        # =============================================================================
 
         return Order(
             id=str(o.id),
@@ -801,7 +834,24 @@ class AlpacaBroker(Broker):
             # raw = await _paginate_orders(self._client, GetOrdersRequest(status="all", after=after, limit=500), label="get_orders/poll_fills")
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            raw = await _paginate_orders(self._client, GetOrdersRequest(status="all", after=after, limit=500, nested=True), label="get_orders/poll_fills")
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Use Flat Pagination (nested=False) in poll_fills (RC-1A)
+            # ORIGINAL INTENT: Passed nested=True so bracket/OTO child legs arrived nested
+            #   under parent orders (2026-11-04).
+            # REASON FOR CHANGE: Alpaca applies limit=500 to flat order rows BEFORE nesting
+            #   and hides replaced/canceled children. With 580-747 orders over 48h, nested=True
+            #   returns 145-183 parents (<500), breaking Page 1 early and silently dropping
+            #   fills (e.g. WOLF 720bc4c5 on Dec 18, stalling 7 others 305s-7967s). Flat
+            #   nested=False returns every parent AND child order cleanly in 500-row pages.
+            #   Unrolling legs/related_orders below remains intact for nested mock objects.
+            # SAFE ROLLBACK: Previous nested=True line preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # raw = await _paginate_orders(self._client, GetOrdersRequest(status="all", after=after, limit=500, nested=True), label="get_orders/poll_fills")
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            raw = await _paginate_orders(self._client, GetOrdersRequest(status="all", after=after, limit=500, nested=False), label="get_orders/poll_fills")
+            # =============================================================================
             # =============================================================================
 
         except BrokerTimeoutError:
@@ -903,7 +953,12 @@ class AlpacaBroker(Broker):
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             strategy, reason = self._meta.get(oid, ("alpaca", ""))
+            raw_parent = getattr(o, "parent_order_id", None) or getattr(o, "parent_id", None)
+            if raw_parent and oid not in self._order_parent_ids:
+                self._order_parent_ids[oid] = str(raw_parent)
             parent_id = self._order_parent_ids.get(oid)
+            intent_str = str(getattr(o, "position_intent", "") or "").split(".")[-1].lower()
+            is_close_intent = intent_str in {"sell_to_close", "buy_to_close"}
             if parent_id and strategy in ("alpaca", "unknown", ""):
                 p_strat, p_reason = self._meta.get(parent_id, (strategy, reason))
                 if p_strat not in ("alpaca", "unknown", ""):
@@ -919,7 +974,7 @@ class AlpacaBroker(Broker):
                 order_type_str = str(getattr(o, "order_type", getattr(o, "type", ""))).lower()
                 if "stop" in order_type_str:
                     reason = "stop_loss"
-                elif "limit" in order_type_str and parent_id:
+                elif "limit" in order_type_str and (parent_id or is_close_intent):
                     reason = "take_profit"
             # =============================================================================
             # [MODIFIED 2026-12-17]: Post-Restart DB Parent Strategy Attribution Fallback (RC-2A)

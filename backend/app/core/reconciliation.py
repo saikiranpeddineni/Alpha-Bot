@@ -147,25 +147,72 @@ class TradingEngineReconciliationMixin:
                     p.strategy = existing_lot.strategy
                     continue
 
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Pass expected_side & Skip Exit Fallback Payloads (RC-3)
+            # ORIGINAL INTENT: Called get_latest_entry_order_payload(p.symbol, self.mode)
+            #   without side filter and accepted any latest order as fallback_payload.
+            # REASON FOR CHANGE: Prevent mis-tagged SELL close orders (e.g. Dec 18 QQQ
+            #   69002028) from hijacking owning strategy or injecting exit-order metadata.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # strat = "manual"
+            # if hasattr(self.broker, "_symbol_strategies"):
+            #     db_strat = self.db.get_latest_entry_order_strategy(p.symbol, self.mode)
+            #     if db_strat:
+            #         self.broker._symbol_strategies[p.symbol] = db_strat
+            #         strat = db_strat
+            #         applog.info("engine", f"Restored strategy '{db_strat}' for active position {p.symbol}")
+            # entry_payload = self.db.get_latest_entry_order_payload(p.symbol, self.mode)
+            # if not isinstance(entry_payload, dict):
+            #     entry_payload = None
+            # fallback_payload = self.db.get_latest_order_payload(p.symbol, self.mode)
+            # if not isinstance(fallback_payload, dict):
+            #     fallback_payload = None
+            # order_payload = entry_payload or fallback_payload
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            expected_side = "buy" if float(p.qty) > 0 else "sell"
+            try:
+                entry_sig_params = inspect.signature(self.db.get_latest_entry_order_payload).parameters
+            except (TypeError, ValueError):
+                entry_sig_params = {}
+            if "expected_side" in entry_sig_params:
+                entry_payload = self.db.get_latest_entry_order_payload(
+                    p.symbol, self.mode, expected_side=expected_side
+                )
+            else:
+                entry_payload = self.db.get_latest_entry_order_payload(p.symbol, self.mode)
+            if not isinstance(entry_payload, dict):
+                entry_payload = None
+
             strat = "manual"
-            if hasattr(self.broker, "_symbol_strategies"):
+            if entry_payload and entry_payload.get("strategy"):
+                db_strat = str(entry_payload["strategy"])
+                strat = db_strat
+                if hasattr(self.broker, "_symbol_strategies"):
+                    self.broker._symbol_strategies[p.symbol] = db_strat
+                applog.info("engine", f"Restored strategy '{db_strat}' for active position {p.symbol}")
+            elif hasattr(self.broker, "_symbol_strategies"):
                 db_strat = self.db.get_latest_entry_order_strategy(p.symbol, self.mode)
-                if db_strat:
+                if db_strat and not str(db_strat).lower().startswith((
+                    "pisdiscretionaryexit", "pis exit", "pis_protection",
+                    "emergency_protection", "manual_close", "eod",
+                    "orphan_broker_reconciliation", "broker fill",
+                )):
                     self.broker._symbol_strategies[p.symbol] = db_strat
                     strat = db_strat
                     applog.info("engine", f"Restored strategy '{db_strat}' for active position {p.symbol}")
 
-            # Position ownership comes from the latest true ENTRY, never from a
-            # newer emergency/protective order.  This keeps UI attribution and
-            # strategy-specific exit management bound to the strategy that opened
-            # the surviving position.
-            entry_payload = self.db.get_latest_entry_order_payload(p.symbol, self.mode)
-            if not isinstance(entry_payload, dict):
-                entry_payload = None
             fallback_payload = self.db.get_latest_order_payload(p.symbol, self.mode)
             if not isinstance(fallback_payload, dict):
                 fallback_payload = None
+            elif str(fallback_payload.get("leg") or "").lower() == "exit" or str(
+                fallback_payload.get("client_order_id") or ""
+            ).lower().startswith(("ad-close-", "close-", "eod-", "flatten-")):
+                fallback_payload = None
             order_payload = entry_payload or fallback_payload
+            # =============================================================================
             if entry_payload and entry_payload.get("strategy"):
                 strat = str(entry_payload["strategy"])
                 p.strategy = strat
@@ -487,44 +534,78 @@ class TradingEngineReconciliationMixin:
                     # Case 3: Orphan positions held at broker with NO local lot (e.g. split remnants or external trades)
                     orphan_at_broker = {s for s in unexplained_mismatches if s in broker_syms and s not in db_syms}
                     if orphan_at_broker:
+                        import math as _math
                         _call_scoped_reconcile(orphan_at_broker, prune_absent=False)
                         for orphan_sym in orphan_at_broker:
                             lot = getattr(self.portfolio, "_lots", {}).get(orphan_sym) if self.portfolio else None
-                            stop_val = getattr(lot, "stop_loss", None) if lot else "N/A"
-                            applog.warning(
-                                "engine.reconciliation",
-                                f"WARN_ORPHAN_ADOPTED: Broker orphan {orphan_sym} (qty={broker_syms.get(orphan_sym)}) adopted into active portfolio lots with protective stop {stop_val}.",
+                            stop_val = getattr(lot, "stop_loss", None) if lot else None
+                            broker_qty = float(broker_syms.get(orphan_sym, 0.0) or 0.0)
+                            entry_px = float(getattr(lot, "avg_price", 0.0) or 0.0) if lot else 0.0
+                            has_valid_stop = (
+                                lot is not None
+                                and isinstance(stop_val, (int, float))
+                                and not isinstance(stop_val, bool)
+                                and _math.isfinite(float(stop_val))
+                                and float(stop_val) > 0.0
+                                and (
+                                    entry_px <= 0.0
+                                    or (broker_qty > 0 and float(stop_val) < entry_px)
+                                    or (broker_qty < 0 and float(stop_val) > entry_px)
+                                )
                             )
-                            if hasattr(self, "orphan_reconciliation_events") and isinstance(self.orphan_reconciliation_events, list):
-                                self.orphan_reconciliation_events.append({
-                                    "timestamp": now.isoformat(),
-                                    "event": "WARN_ORPHAN_ADOPTED",
-                                    "symbol": orphan_sym,
-                                    "qty": broker_syms.get(orphan_sym),
-                                    "stop_loss": stop_val,
-                                    "details": f"Broker orphan adopted into active portfolio lots with protective stop {stop_val}.",
-                                })
-                    # =============================================================================
+                            if has_valid_stop:
+                                applog.warning(
+                                    "engine.reconciliation",
+                                    f"WARN_ORPHAN_ADOPTED: Broker orphan {orphan_sym} (qty={broker_syms.get(orphan_sym)}) adopted into active portfolio lots with protective stop {stop_val}.",
+                                )
+                                if hasattr(self, "orphan_reconciliation_events") and isinstance(self.orphan_reconciliation_events, list):
+                                    self.orphan_reconciliation_events.append({
+                                        "timestamp": now.isoformat(),
+                                        "event": "WARN_ORPHAN_ADOPTED",
+                                        "symbol": orphan_sym,
+                                        "qty": broker_syms.get(orphan_sym),
+                                        "stop_loss": stop_val,
+                                        "details": f"Broker orphan adopted into active portfolio lots with protective stop {stop_val}.",
+                                    })
+                                continue
+                            # =============================================================================
+                            # [MODIFIED 2026-12-19]: Gate Case 3 Emergency Liquidation on Adoption/Stop Failure (RC-2)
+                            # ORIGINAL INTENT: Unconditionally liquidated every Case 3 orphan right after
+                            #   adopting it (from 2026-11-06 SOXX 3:1 split incident).
+                            # REASON FOR CHANGE: Falling straight through from WARN_ORPHAN_ADOPTED into
+                            #   _close_position_guarded immediately dumped legitimately adopted, stop-protected
+                            #   positions. Now only liquidate when adoption failed or protective stop geometry
+                            #   is missing/invalid.
+                            # SAFE ROLLBACK: Previous unconditional fallthrough lines preserved below as comments.
+                            # -----------------------------------------------------------------------------
+                            # [PREVIOUS CODE - PRESERVED]:
+                            # applog.warning("engine.reconciliation", f"WARN_ORPHAN_ADOPTED: Broker orphan {orphan_sym} ...")
+                            # # fell straight through unconditionally to:
+                            # applog.error("engine.heartbeat", f"CRITICAL: Orphan position at broker detected for {orphan_sym} ...")
+                            # await self._close_position_guarded(orphan_sym, reason="orphan_broker_reconciliation_liquidation")
+                            # -----------------------------------------------------------------------------
+                            # [NEW CODE]:
                             applog.error(
                                 "engine.heartbeat",
-                                f"CRITICAL: Orphan position at broker detected for {orphan_sym} (broker holds {broker_syms.get(orphan_sym)} with no active DB lot). "
-                                f"Initiating immediate emergency guarded liquidation to prevent unmanaged overnight exposure."
+                                f"CRITICAL: Orphan position at broker detected for {orphan_sym} (broker holds {broker_syms.get(orphan_sym)} with no valid adopted lot/stop; stop={stop_val}). "
+                                f"Initiating immediate emergency guarded liquidation to prevent unmanaged exposure."
                             )
                             try:
                                 await self._close_position_guarded(orphan_sym, reason="orphan_broker_reconciliation_liquidation")
                                 applog.warning(
                                     "engine.reconciliation",
-                                    f"WARN_ORPHAN_DRAINED: Broker orphan {orphan_sym} drained via emergency guarded liquidation.",
+                                    f"WARN_ORPHAN_DRAINED: Unprotected broker orphan {orphan_sym} drained via emergency guarded liquidation.",
                                 )
                                 if hasattr(self, "orphan_reconciliation_events") and isinstance(self.orphan_reconciliation_events, list):
                                     self.orphan_reconciliation_events.append({
                                         "timestamp": now.isoformat(),
                                         "event": "WARN_ORPHAN_DRAINED",
                                         "symbol": orphan_sym,
-                                        "details": "Broker orphan drained via emergency guarded liquidation.",
+                                        "details": "Unprotected broker orphan drained via emergency guarded liquidation.",
                                     })
                             except Exception as exc:
                                 applog.error("engine.heartbeat", f"Failed to liquidate orphan position {orphan_sym}: {exc}")
+                            # =============================================================================
             else:
                 applog.info(
                     "engine.heartbeat",

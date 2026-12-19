@@ -18,6 +18,50 @@ from app.core.applog import applog
 from app.core.domain import Order, OrderRequest, OrderSide, OrderStatus, OrderType
 
 
+# =============================================================================
+# [MODIFIED 2026-12-19]: Shared 42210000 Geometry Auto-Heal Helpers (RC-4)
+# ORIGINAL INTENT: submit, replace_exit_leg, and update_stop_loss each duplicated
+#   a single-shot +/-0.05 clamp on 42210000 stop geometry rejections.
+# REASON FOR CHANGE: On Dec 18 QQQ ($668), market dipped $0.10 to $667.90 during
+#   the retry, rejecting the single +/-0.05 attempt ($667.95) and leaving the
+#   residual runner without broker protection for 90s. Centralizing a widening,
+#   price-proportional 3-attempt helper prevents duplicate logic and handles
+#   both low- and high-priced tickers cleanly.
+# SAFE ROLLBACK: Remove helpers and restore single-shot blocks preserved below.
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+_MAX_STOP_HEAL_ATTEMPTS = 3
+
+
+def _parse_market_price_from_error(err_s: str) -> float | None:
+    import re
+    m_px = re.search(r'"market_price":\s*"([0-9]+(?:\.[0-9]+)?)"', err_s)
+    if not m_px:
+        return None
+    try:
+        px = float(m_px.group(1))
+        return px if px > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_stop_geometry_error(err_s: str) -> bool:
+    return "42210000" in err_s and (
+        "greater than current price" in err_s or "less than current price" in err_s
+    )
+
+
+def _compute_healed_stop_price(live_mkt: float, is_buy_stop: bool, attempt: int) -> float:
+    # Widening buffer: attempt 1 -> max($0.05, 5 bps), attempt 2 -> max($0.12, 12 bps),
+    # attempt 3 -> max($0.25, 25 bps).
+    floor_cents = (0.05, 0.12, 0.25)[min(max(attempt - 1, 0), 2)]
+    bps_frac = (0.0005, 0.0012, 0.0025)[min(max(attempt - 1, 0), 2)]
+    buffer = max(floor_cents, round(live_mkt * bps_frac, 2))
+    raw_px = live_mkt + buffer if is_buy_stop else max(0.01, live_mkt - buffer)
+    return round(raw_px, 2)
+# =============================================================================
+
+
 async def _paginate_orders(client: object, request: object, label: str = "get_orders") -> list:
     """Page Alpaca orders in ascending submission-time order.
 
@@ -72,8 +116,29 @@ async def _paginate_orders(client: object, request: object, label: str = "get_or
                 all_orders.append(order)
                 new_count += 1
 
+        # =============================================================================
+        # [MODIFIED 2026-12-19]: Warn on Potential nested=True Truncation (RC-1A)
+        # ORIGINAL INTENT: Broke immediately whenever len(page) < page_size.
+        # REASON FOR CHANGE: Alpaca applies limit=500 on flat rows BEFORE nesting
+        #   child legs (and hides replaced/canceled children), so nested=True returns
+        #   145-183 parents (<500) even when 500+ flat orders exist, truncating Page 1.
+        #   poll_fills now uses nested=False; warn loudly if any caller passes nested=True.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if len(page) < page_size:
+        #     break
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if len(page) < page_size:
+            if nested:
+                applog.warning(
+                    "broker.alpaca",
+                    f"{label}: nested=True returned {len(page)} < {page_size} parent rows; "
+                    "Alpaca applies limit on flat rows before nesting, so results may be truncated",
+                )
             break
+        # =============================================================================
         if new_count == 0:
             applog.error("broker.alpaca", f"{label}: pagination returned no new order IDs")
             break
@@ -221,24 +286,66 @@ class AlpacaBroker(legacy.AlpacaBroker):
         # [NEW CODE]:
         except Exception as exc:  # noqa: BLE001
             err_s = str(exc)
-            if "42210000" in err_s and ("greater than current price" in err_s or "less than current price" in err_s):
-                import re
-                m_px = re.search(r'"market_price":\s*"([0-9\.]+)"', err_s)
-                if m_px:
-                    live_mkt = float(m_px.group(1))
-                    is_buy = req.side == OrderSide.BUY
-                    healed_stop = round(live_mkt + 0.05 if is_buy else live_mkt - 0.05, 2)
-                    if hasattr(request, "stop_price"):
-                        request.stop_price = normalize_stock_price(healed_stop)
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Bounded 3-Attempt Widening 42210000 Stop Heal (RC-4)
+            # ORIGINAL INTENT: Single retry clamped stop to live_mkt +/- 0.05.
+            # REASON FOR CHANGE: On Dec 18 QQQ ($668 -> $667.90), one +/-0.05 retry
+            #   ($667.95) still crossed the live price and left the runner unprotected.
+            # SAFE ROLLBACK: Previous single-shot block preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if "42210000" in err_s and ("greater than current price" in err_s or "less than current price" in err_s):
+            #     import re
+            #     m_px = re.search(r'"market_price":\s*"([0-9\.]+)"', err_s)
+            #     if m_px:
+            #         live_mkt = float(m_px.group(1))
+            #         is_buy = req.side == OrderSide.BUY
+            #         healed_stop = round(live_mkt + 0.05 if is_buy else live_mkt - 0.05, 2)
+            #         if hasattr(request, "stop_price"):
+            #             request.stop_price = normalize_stock_price(healed_stop)
+            #         try:
+            #             raw = await legacy._call(
+            #                 self._client.submit_order,
+            #                 request,
+            #                 label=f"submit_order/{req.symbol}_healed",
+            #             )
+            #             applog.info(
+            #                 "broker.alpaca",
+            #                 f"Auto-healed submitted stop price for {req.symbol} to {healed_stop:.2f} (market: {live_mkt:.2f})",
+            #             )
+            #             self._meta[str(raw.id)] = (req.strategy, req.reason)
+            #             self._symbol_strategies[req.symbol.upper()] = req.strategy
+            #             order = self._to_order(raw)
+            #             order.stop_loss = healed_stop
+            #             order.take_profit = req.take_profit
+            #             applog.trade(
+            #                 "broker.alpaca",
+            #                 f"Submitted {req.side.upper()} {qty} {req.symbol} ({req.strategy}) [healed stop @ {healed_stop:.2f}]",
+            #             )
+            #             return order
+            #         except Exception as heal_exc:
+            #             applog.warning("broker.alpaca", f"Auto-heal retry failed for {req.symbol}: {heal_exc}")
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if _is_stop_geometry_error(err_s) and hasattr(request, "stop_price"):
+                heal_err_s = err_s
+                is_buy_stop = (req.side == OrderSide.BUY) or ("greater than current price" in err_s)
+                for attempt in range(1, _MAX_STOP_HEAL_ATTEMPTS + 1):
+                    live_mkt = _parse_market_price_from_error(heal_err_s)
+                    if live_mkt is None:
+                        break
+                    healed_stop = _compute_healed_stop_price(live_mkt, is_buy_stop, attempt)
+                    request.stop_price = normalize_stock_price(healed_stop)
                     try:
                         raw = await legacy._call(
                             self._client.submit_order,
                             request,
-                            label=f"submit_order/{req.symbol}_healed",
+                            label=f"submit_order/{req.symbol}_healed_{attempt}",
                         )
                         applog.info(
                             "broker.alpaca",
-                            f"Auto-healed submitted stop price for {req.symbol} to {healed_stop:.2f} (market: {live_mkt:.2f})",
+                            f"Auto-healed submitted stop price for {req.symbol} to {healed_stop:.2f} "
+                            f"(market: {live_mkt:.2f}, attempt {attempt}/{_MAX_STOP_HEAL_ATTEMPTS})",
                         )
                         self._meta[str(raw.id)] = (req.strategy, req.reason)
                         self._symbol_strategies[req.symbol.upper()] = req.strategy
@@ -251,7 +358,14 @@ class AlpacaBroker(legacy.AlpacaBroker):
                         )
                         return order
                     except Exception as heal_exc:
-                        applog.warning("broker.alpaca", f"Auto-heal retry failed for {req.symbol}: {heal_exc}")
+                        heal_err_s = str(heal_exc)
+                        applog.warning(
+                            "broker.alpaca",
+                            f"Auto-heal retry {attempt}/{_MAX_STOP_HEAL_ATTEMPTS} failed for {req.symbol}: {heal_exc}",
+                        )
+                        if not _is_stop_geometry_error(heal_err_s):
+                            break
+            # =============================================================================
 
             if not self._is_definitive_rejection(exc):
                 msg = (
@@ -396,9 +510,31 @@ class AlpacaBroker(legacy.AlpacaBroker):
                 label=f"verify_replacement/{replacement_id}",
             )
             status = normalize_order_status(getattr(verified, "status", None))
-            if status in {OrderStatus.REJECTED, OrderStatus.CANCELED, OrderStatus.FILLED}:
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Treat FILLED Replacement as Executed Stop, Not Failure (RC-4)
+            # ORIGINAL INTENT: Rejected REJECTED, CANCELED, and FILLED replacements identically
+            #   as unconfirmed replacements returning None.
+            # REASON FOR CHANGE: On Dec 18 NKE (c3a4d97a), the stop executed during PATCH,
+            #   returning OrderStatus.FILLED. Treating FILLED as failure rolled back the PIS
+            #   floor to 32.14 while the position was already closed at broker.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if status in {OrderStatus.REJECTED, OrderStatus.CANCELED, OrderStatus.FILLED}:
+            #     applog.warning("broker.alpaca", f"replace {order_id}: replacement {replacement_id} is {status}")
+            #     return None
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if status in {OrderStatus.REJECTED, OrderStatus.CANCELED}:
                 applog.warning("broker.alpaca", f"replace {order_id}: replacement {replacement_id} is {status}")
                 return None
+            if status == OrderStatus.FILLED:
+                applog.info(
+                    "broker.alpaca",
+                    f"replace {order_id}: replacement {replacement_id} already FILLED at broker; preserving floor",
+                )
+                return self._to_order(verified)
+            # =============================================================================
             actual = getattr(verified, "limit_price" if limit_price is not None else "stop_price", None)
             expected = float(limit_price if limit_price is not None else stop_price)
             if actual is None or abs(float(actual) - expected) > 0.011:
@@ -478,13 +614,55 @@ class AlpacaBroker(legacy.AlpacaBroker):
                     return None
 
             # 2. Geometry auto-heal: market drift past stop price
-            if "42210000" in err_s and ("greater than current price" in err_s or "less than current price" in err_s) and stop_price is not None:
-                import re
-                m_px = re.search(r'"market_price":\s*"([0-9\.]+)"', err_s)
-                if m_px:
-                    live_mkt = float(m_px.group(1))
-                    is_buy_stop = "greater than current price" in err_s
-                    healed_stop = round(live_mkt + 0.05 if is_buy_stop else live_mkt - 0.05, 2)
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Bounded 3-Attempt Geometry Auto-Heal in replace_exit_leg (RC-4)
+            # ORIGINAL INTENT: Single retry clamped replacement stop to live_mkt +/- 0.05
+            #   and returned verified2 without checking terminal REJECTED/CANCELED status.
+            # REASON FOR CHANGE: Survive rapid multi-tick price drift during stop ratcheting
+            #   and return FILLED status cleanly while rejecting REJECTED/CANCELED replacements.
+            # SAFE ROLLBACK: Previous single-shot block preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if "42210000" in err_s and ("greater than current price" in err_s or "less than current price" in err_s) and stop_price is not None:
+            #     import re
+            #     m_px = re.search(r'"market_price":\s*"([0-9\.]+)"', err_s)
+            #     if m_px:
+            #         live_mkt = float(m_px.group(1))
+            #         is_buy_stop = "greater than current price" in err_s
+            #         healed_stop = round(live_mkt + 0.05 if is_buy_stop else live_mkt - 0.05, 2)
+            #         try:
+            #             kwargs2 = dict(kwargs)
+            #             kwargs2["stop_price"] = normalize_stock_price(healed_stop)
+            #             raw2 = await legacy._call(
+            #                 self._client.replace_order_by_id,
+            #                 order_id,
+            #                 ReplaceOrderRequest(**kwargs2),
+            #                 label=f"replace_order/{order_id}_healed",
+            #             )
+            #             replacement_id = str(getattr(raw2, "id", "") or "")
+            #             if replacement_id:
+            #                 verified2 = await legacy._call(
+            #                     self._client.get_order_by_id,
+            #                     replacement_id,
+            #                     label=f"verify_replacement/{replacement_id}",
+            #                 )
+            #                 applog.info(
+            #                     "broker.alpaca",
+            #                     f"Auto-healed stop price replacement for order {order_id} to {healed_stop:.2f} (market: {live_mkt:.2f})",
+            #                 )
+            #                 return self._to_order(verified2)
+            #         except Exception as heal_exc2:
+            #             applog.warning("broker.alpaca", f"Auto-heal replace failed for {order_id}: {heal_exc2}")
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if _is_stop_geometry_error(err_s) and stop_price is not None:
+                heal_err_s = err_s
+                is_buy_stop = "greater than current price" in err_s
+                for attempt in range(1, _MAX_STOP_HEAL_ATTEMPTS + 1):
+                    live_mkt = _parse_market_price_from_error(heal_err_s)
+                    if live_mkt is None:
+                        break
+                    healed_stop = _compute_healed_stop_price(live_mkt, is_buy_stop, attempt)
                     try:
                         kwargs2 = dict(kwargs)
                         kwargs2["stop_price"] = normalize_stock_price(healed_stop)
@@ -492,7 +670,7 @@ class AlpacaBroker(legacy.AlpacaBroker):
                             self._client.replace_order_by_id,
                             order_id,
                             ReplaceOrderRequest(**kwargs2),
-                            label=f"replace_order/{order_id}_healed",
+                            label=f"replace_order/{order_id}_healed_{attempt}",
                         )
                         replacement_id = str(getattr(raw2, "id", "") or "")
                         if replacement_id:
@@ -501,13 +679,29 @@ class AlpacaBroker(legacy.AlpacaBroker):
                                 replacement_id,
                                 label=f"verify_replacement/{replacement_id}",
                             )
+                            v2_status = normalize_order_status(getattr(verified2, "status", None))
+                            if v2_status in {OrderStatus.REJECTED, OrderStatus.CANCELED}:
+                                applog.warning(
+                                    "broker.alpaca",
+                                    f"replace {order_id}: healed replacement {replacement_id} is {v2_status}",
+                                )
+                                return None
                             applog.info(
                                 "broker.alpaca",
-                                f"Auto-healed stop price replacement for order {order_id} to {healed_stop:.2f} (market: {live_mkt:.2f})",
+                                f"Auto-healed stop price replacement for order {order_id} to {healed_stop:.2f} "
+                                f"(market: {live_mkt:.2f}, attempt {attempt}/{_MAX_STOP_HEAL_ATTEMPTS}, status={v2_status})",
                             )
                             return self._to_order(verified2)
+                        break
                     except Exception as heal_exc2:
-                        applog.warning("broker.alpaca", f"Auto-heal replace failed for {order_id}: {heal_exc2}")
+                        heal_err_s = str(heal_exc2)
+                        applog.warning(
+                            "broker.alpaca",
+                            f"Auto-heal replace attempt {attempt}/{_MAX_STOP_HEAL_ATTEMPTS} failed for {order_id}: {heal_exc2}",
+                        )
+                        if not _is_stop_geometry_error(heal_err_s):
+                            break
+            # =============================================================================
 
             applog.warning("broker.alpaca", f"replace {order_id} failed: {exc}")
             return None
@@ -532,19 +726,50 @@ class AlpacaBroker(legacy.AlpacaBroker):
                     f"cancel_all: broker reported cancellation failures: {failures}",
                 )
 
-            remaining = await legacy._call(
-                self._client.get_orders,
-                GetOrdersRequest(status="open", limit=500),
-                label="get_orders/cancel_all_verify",
-            )
-            if remaining:
-                ids = [str(getattr(o, "id", "unknown")) for o in remaining]
-                applog.error(
-                    "broker.alpaca",
-                    f"cancel_all verification failed; open orders remain: {ids}",
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Bounded Async Settlement Polling in cancel_all (RC-4)
+            # ORIGINAL INTENT: Checked open orders exactly once immediately after cancel_orders.
+            # REASON FOR CHANGE: Alpaca processes cancellations asynchronously; on Dec 18 EOD
+            #   flatten (L54781, L54795) pending_cancel orders triggered false ERROR verification
+            #   failures that cleared moments later. Poll up to 4 times (~1.5s total) before erroring.
+            # SAFE ROLLBACK: Previous single check preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # remaining = await legacy._call(
+            #     self._client.get_orders,
+            #     GetOrdersRequest(status="open", limit=500),
+            #     label="get_orders/cancel_all_verify",
+            # )
+            # if remaining:
+            #     ids = [str(getattr(o, "id", "unknown")) for o in remaining]
+            #     applog.error(
+            #         "broker.alpaca",
+            #         f"cancel_all verification failed; open orders remain: {ids}",
+            #     )
+            #     return
+            # applog.info("broker.alpaca", "cancel_all: verified no open orders remain")
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            import asyncio
+            remaining = []
+            for delay in (0.0, 0.25, 0.5, 0.75):
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
+                remaining = await legacy._call(
+                    self._client.get_orders,
+                    GetOrdersRequest(status="open", limit=500),
+                    label="get_orders/cancel_all_verify",
                 )
-                return
-            applog.info("broker.alpaca", "cancel_all: verified no open orders remain")
+                if not remaining:
+                    applog.info("broker.alpaca", "cancel_all: verified no open orders remain")
+                    return
+            ids = [str(getattr(o, "id", "unknown")) for o in remaining]
+            applog.error(
+                "broker.alpaca",
+                f"cancel_all verification failed; open orders remain: {ids}",
+            )
+            return
+            # =============================================================================
         except BrokerTimeoutError:
             applog.error("broker.alpaca", "cancel_all timed out; state is ambiguous")
         except Exception as exc:  # noqa: BLE001
@@ -635,24 +860,61 @@ class AlpacaBroker(legacy.AlpacaBroker):
                     return True
                 except Exception as e:
                     err_s = str(e)
-                    if "42210000" in err_s and ("greater than current price" in err_s or "less than current price" in err_s):
-                        import re
-                        m_px = re.search(r'"market_price":\s*"([0-9\.]+)"', err_s)
-                        if m_px:
-                            live_mkt = float(m_px.group(1))
-                            healed_stop = round(live_mkt + 0.05 if not is_long else live_mkt - 0.05, 2)
+                    # =============================================================================
+                    # [MODIFIED 2026-12-19]: Bounded 3-Attempt Heal in update_stop_loss Replace (RC-4)
+                    # ORIGINAL INTENT: Single +/-0.05 retry on 42210000 during replace_order_by_id.
+                    # REASON FOR CHANGE: Use centralized widening buffer helper across all stop paths.
+                    # SAFE ROLLBACK: Previous single-shot block preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if "42210000" in err_s and ("greater than current price" in err_s or "less than current price" in err_s):
+                    #     import re
+                    #     m_px = re.search(r'"market_price":\s*"([0-9\.]+)"', err_s)
+                    #     if m_px:
+                    #         live_mkt = float(m_px.group(1))
+                    #         healed_stop = round(live_mkt + 0.05 if not is_long else live_mkt - 0.05, 2)
+                    #         try:
+                    #             req_healed = ReplaceOrderRequest(stop_price=normalize_stock_price(healed_stop))
+                    #             res2 = await legacy._call(self._client.replace_order_by_id, str(o.id), req_healed, label=f"replace_order/{o.id}_healed")
+                    #             if res2 and hasattr(res2, "id"):
+                    #                 self._meta[str(res2.id)] = ("alpaca", "stop_loss")
+                    #             applog.info(
+                    #                 "broker.alpaca",
+                    #                 f"Auto-healed stop price geometry for {sym} to {healed_stop:.2f} (market: {live_mkt:.2f})",
+                    #             )
+                    #             return True
+                    #         except Exception:
+                    #             pass
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    if _is_stop_geometry_error(err_s):
+                        heal_err_s = err_s
+                        for attempt in range(1, _MAX_STOP_HEAL_ATTEMPTS + 1):
+                            live_mkt = _parse_market_price_from_error(heal_err_s)
+                            if live_mkt is None:
+                                break
+                            healed_stop = _compute_healed_stop_price(live_mkt, not is_long, attempt)
                             try:
                                 req_healed = ReplaceOrderRequest(stop_price=normalize_stock_price(healed_stop))
-                                res2 = await legacy._call(self._client.replace_order_by_id, str(o.id), req_healed, label=f"replace_order/{o.id}_healed")
+                                res2 = await legacy._call(
+                                    self._client.replace_order_by_id,
+                                    str(o.id),
+                                    req_healed,
+                                    label=f"replace_order/{o.id}_healed_{attempt}",
+                                )
                                 if res2 and hasattr(res2, "id"):
                                     self._meta[str(res2.id)] = ("alpaca", "stop_loss")
                                 applog.info(
                                     "broker.alpaca",
-                                    f"Auto-healed stop price geometry for {sym} to {healed_stop:.2f} (market: {live_mkt:.2f})",
+                                    f"Auto-healed stop price geometry for {sym} to {healed_stop:.2f} "
+                                    f"(market: {live_mkt:.2f}, attempt {attempt}/{_MAX_STOP_HEAL_ATTEMPTS})",
                                 )
                                 return True
-                            except Exception:
-                                pass
+                            except Exception as heal_e:
+                                heal_err_s = str(heal_e)
+                                if not _is_stop_geometry_error(heal_err_s):
+                                    break
+                    # =============================================================================
                     applog.warning("broker.alpaca", f"replace_order_by_id for {sym} ({o.id}) failed: {e}")
                     break
 
@@ -669,18 +931,54 @@ class AlpacaBroker(legacy.AlpacaBroker):
                     new_order = await legacy._call(self._client.submit_order, new_req, label=f"submit_clean_stop/{sym}")
                 except Exception as sub_err:
                     sub_s = str(sub_err)
-                    if "42210000" in sub_s and ("greater than current price" in sub_s or "less than current price" in sub_s):
-                        import re
-                        m_px = re.search(r'"market_price":\s*"([0-9\.]+)"', sub_s)
-                        if m_px:
-                            live_mkt = float(m_px.group(1))
-                            healed_stop = round(live_mkt + 0.05 if not is_long else live_mkt - 0.05, 2)
+                    # =============================================================================
+                    # [MODIFIED 2026-12-19]: Bounded 3-Attempt Heal in Clean Stop Submit (RC-4)
+                    # ORIGINAL INTENT: Single +/-0.05 retry on 42210000 when submitting clean stop.
+                    # REASON FOR CHANGE: Use centralized widening buffer helper across all stop paths.
+                    # SAFE ROLLBACK: Previous single-shot block preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if "42210000" in sub_s and ("greater than current price" in sub_s or "less than current price" in sub_s):
+                    #     import re
+                    #     m_px = re.search(r'"market_price":\s*"([0-9\.]+)"', sub_s)
+                    #     if m_px:
+                    #         live_mkt = float(m_px.group(1))
+                    #         healed_stop = round(live_mkt + 0.05 if not is_long else live_mkt - 0.05, 2)
+                    #         new_req.stop_price = normalize_stock_price(healed_stop)
+                    #         new_order = await legacy._call(self._client.submit_order, new_req, label=f"submit_clean_stop/{sym}_healed")
+                    #     else:
+                    #         raise
+                    # else:
+                    #     raise
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    if _is_stop_geometry_error(sub_s):
+                        heal_err_s = sub_s
+                        new_order = None
+                        last_exc: Exception = sub_err
+                        for attempt in range(1, _MAX_STOP_HEAL_ATTEMPTS + 1):
+                            live_mkt = _parse_market_price_from_error(heal_err_s)
+                            if live_mkt is None:
+                                break
+                            healed_stop = _compute_healed_stop_price(live_mkt, not is_long, attempt)
                             new_req.stop_price = normalize_stock_price(healed_stop)
-                            new_order = await legacy._call(self._client.submit_order, new_req, label=f"submit_clean_stop/{sym}_healed")
-                        else:
-                            raise
+                            try:
+                                new_order = await legacy._call(
+                                    self._client.submit_order,
+                                    new_req,
+                                    label=f"submit_clean_stop/{sym}_healed_{attempt}",
+                                )
+                                break
+                            except Exception as heal_sub_err:
+                                last_exc = heal_sub_err
+                                heal_err_s = str(heal_sub_err)
+                                if not _is_stop_geometry_error(heal_err_s):
+                                    break
+                        if new_order is None:
+                            raise last_exc
                     else:
                         raise
+                    # =============================================================================
                 self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
                 applog.info("broker.alpaca", f"Set clean protective stop for {sym}: {qty} shares @ {new_req.stop_price:.2f}")
                 return True

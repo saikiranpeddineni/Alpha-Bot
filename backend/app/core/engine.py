@@ -6725,182 +6725,122 @@ class TradingEngine(
 
                 # [NEW CODE]:
 
-                position_bad = broker_syms != db_syms
-
-                if position_bad:
-
-                    diagnostics["positions_reconciled"] = False
-
-                    # Check if mismatched symbols have active open orders in flight
-
-                    mismatched_syms = {
-
-                        s for s in set(broker_syms) | set(db_syms)
-
-                        if abs(broker_syms.get(s, 0.0) - db_syms.get(s, 0.0)) > 1e-6
-
-                    }
-
+                # =============================================================================
+                # [MODIFIED 2026-12-19]: Delegate Heartbeat Reconciliation to Mixin (RC-1B)
+                # ORIGINAL INTENT: Inline heartbeat block handled mismatch streak, poll_fills(),
+                #   and Cases 1/2/3 directly (2026-10-23, 2026-11-04, 2026-11-06).
+                # REASON FOR CHANGE: Commit ba1530f hardened reconciliation.py:_evaluate_position_reconciliation
+                #   (poll_fills(since=earliest_entry-1h) + _drain_fills before pruning + scoped reconcile),
+                #   but this inline block bypassed it completely (0 live callers!), triggering 11 premature
+                #   WARN_ORPHAN_DRAINED events and 2 bogus SOLD MORE SHORT entries on Dec 18.
+                # SAFE ROLLBACK: Inline block preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # position_bad = broker_syms != db_syms
+                # if position_bad:
+                #     diagnostics["positions_reconciled"] = False
+                #     mismatched_syms = {s for s in set(broker_syms) | set(db_syms) if abs(broker_syms.get(s, 0.0) - db_syms.get(s, 0.0)) > 1e-6}
+                #     try:
+                #         open_orders = await self.broker.open_orders()
+                #         in_flight_syms = {getattr(o, "symbol", "").upper() for o in open_orders if getattr(o, "symbol", "")}
+                #     except Exception:
+                #         in_flight_syms = set()
+                #     unexplained_mismatches = mismatched_syms - in_flight_syms
+                #     if unexplained_mismatches:
+                #         self._position_reconciliation_mismatch_streak += 1
+                #         applog.warning("engine.heartbeat", f"Position reconciliation mismatch confirmation {self._position_reconciliation_mismatch_streak}/2. Broker: {broker_syms}, DB lots: {db_syms} (unexplained: {unexplained_mismatches})")
+                #         if self._position_reconciliation_mismatch_streak >= 3:
+                #             if hasattr(self.broker, "poll_fills"):
+                #                 try:
+                #                     await self.broker.poll_fills()
+                #                 except Exception:
+                #                     pass
+                #             # Case 1: Ghost DB lots (closed at broker, but lingered locally)
+                #             absent_at_broker = {s for s in unexplained_mismatches if s in db_syms and s not in broker_syms}
+                #             if absent_at_broker:
+                #                 self._reconcile_positions(broker_positions)
+                #                 for sym in absent_at_broker:
+                #                     applog.warning(
+                #                         "engine.reconciliation",
+                #                         f"WARN_ORPHAN_DRAINED: Local ghost lot {sym} drained from portfolio lots; broker confirmed 0 position.",
+                #                     )
+                #                     if hasattr(self, "orphan_reconciliation_events") and isinstance(self.orphan_reconciliation_events, list):
+                #                         self.orphan_reconciliation_events.append({
+                #                             "timestamp": now.isoformat(),
+                #                             "event": "WARN_ORPHAN_DRAINED",
+                #                             "symbol": sym,
+                #                             "details": "Local ghost lot drained from portfolio lots; broker confirmed 0 position.",
+                #                         })
+                #                 applog.info("engine.heartbeat", f"Broker truth position reconciliation restored for {absent_at_broker}; clearing stale local lots.")
+                #             # Case 2: Quantity mismatch on active positions (e.g. stock split or partial fill divergence)
+                #             qty_mismatch = {s for s in unexplained_mismatches if s in broker_syms and s in db_syms}
+                #             if qty_mismatch:
+                #                 self._reconcile_positions(broker_positions)
+                #                 applog.warning(
+                #                     "engine.heartbeat",
+                #                     f"Broker truth quantity resynchronized for {qty_mismatch}: "
+                #                     f"broker={[broker_syms[s] for s in qty_mismatch]}, DB lots={[db_syms[s] for s in qty_mismatch]}."
+                #                 )
+                #             # Case 3: Orphan positions held at broker with NO local lot (e.g. split remnants or external trades)
+                #             orphan_at_broker = {s for s in unexplained_mismatches if s in broker_syms and s not in db_syms}
+                #             if orphan_at_broker:
+                #                 self._reconcile_positions(broker_positions)
+                #                 for orphan_sym in orphan_at_broker:
+                #                     lot = getattr(self.portfolio, "_lots", {}).get(orphan_sym) if self.portfolio else None
+                #                     stop_val = getattr(lot, "stop_loss", None) if lot else "N/A"
+                #                     applog.warning(
+                #                         "engine.reconciliation",
+                #                         f"WARN_ORPHAN_ADOPTED: Broker orphan {orphan_sym} (qty={broker_syms.get(orphan_sym)}) adopted into active portfolio lots with protective stop {stop_val}.",
+                #                     )
+                #                     if hasattr(self, "orphan_reconciliation_events") and isinstance(self.orphan_reconciliation_events, list):
+                #                         self.orphan_reconciliation_events.append({
+                #                             "timestamp": now.isoformat(),
+                #                             "event": "WARN_ORPHAN_ADOPTED",
+                #                             "symbol": orphan_sym,
+                #                             "qty": broker_syms.get(orphan_sym),
+                #                             "stop_loss": stop_val,
+                #                             "details": f"Broker orphan adopted into active portfolio lots with protective stop {stop_val}.",
+                #                         })
+                #                     applog.error(
+                #                         "engine.heartbeat",
+                #                         f"CRITICAL: Orphan position at broker detected for {orphan_sym} (broker holds {broker_syms.get(orphan_sym)} with no active DB lot). "
+                #                         f"Initiating immediate emergency guarded liquidation to prevent unmanaged overnight exposure."
+                #                     )
+                #                     try:
+                #                         await self._close_position_guarded(orphan_sym, reason="orphan_broker_reconciliation_liquidation")
+                #                         applog.warning(
+                #                             "engine.reconciliation",
+                #                             f"WARN_ORPHAN_DRAINED: Broker orphan {orphan_sym} drained via emergency guarded liquidation.",
+                #                         )
+                #                         if hasattr(self, "orphan_reconciliation_events") and isinstance(self.orphan_reconciliation_events, list):
+                #                             self.orphan_reconciliation_events.append({
+                #                                 "timestamp": now.isoformat(),
+                #                                 "event": "WARN_ORPHAN_DRAINED",
+                #                                 "symbol": orphan_sym,
+                #                                 "details": "Broker orphan drained via emergency guarded liquidation.",
+                #                             })
+                #                     except Exception as exc:
+                #                         applog.error("engine.heartbeat", f"Failed to liquidate orphan position {orphan_sym}: {exc}")
+                #     else:
+                #         applog.info("engine.heartbeat", f"Transient position delta for {mismatched_syms} accounted for by in-flight open orders; awaiting fill completion")
+                # else:
+                #     self._position_reconciliation_mismatch_streak = 0
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                open_orders_for_recon = []
+                if broker_syms != db_syms:
                     try:
-
-                        open_orders = await self.broker.open_orders()
-
-                        in_flight_syms = {
-
-                            getattr(o, "symbol", "").upper() for o in open_orders
-
-                            if getattr(o, "symbol", "")
-
-                        }
-
+                        open_orders_for_recon = await self.broker.open_orders()
                     except Exception:
-
-                        in_flight_syms = set()
-
-
-
-                    unexplained_mismatches = mismatched_syms - in_flight_syms
-
-                    if unexplained_mismatches:
-
-                        self._position_reconciliation_mismatch_streak += 1
-
-                        applog.warning(
-
-                            "engine.heartbeat",
-
-                            f"Position reconciliation mismatch confirmation {self._position_reconciliation_mismatch_streak}/2. "
-
-                            f"Broker: {broker_syms}, DB lots: {db_syms} (unexplained: {unexplained_mismatches})",
-
-                        )
-                        # =============================================================================
-                        # [MODIFIED 2026-11-04]: Auto-Reconcile Orphaned Lots Closed at Broker
-                        # ORIGINAL INTENT: Incremented mismatch streak indefinitely, latching SAFE_MODE
-                        #   permanently and blocking all new entries even after broker confirmed positions closed.
-                        # REASON FOR CHANGE: When Alpaca executes child bracket stops server-side, the
-                        #   broker position disappears without an open order in flight. After 3 confirmations,
-                        #   trigger fill polling and synchronize local lots with authoritative broker positions
-                        #   to clear ghost lots (e.g. MRNA, RIOT on 2026-11-04) and restore normal engine health.
-                        # SAFE ROLLBACK: The original code is preserved above and below.
-                        # -----------------------------------------------------------------------------
-                        # [NEW CODE]:
-                        # =============================================================================
-                        # [MODIFIED 2026-11-06]: Bi-Directional Auto-Reconciliation of Orphaned & Split Positions
-                        # ORIGINAL INTENT: Only reconciled when symbols were absent at broker (s in db_syms and s not in broker_syms).
-                        # REASON FOR CHANGE: When Alpaca executed a 3:1 forward split on SOXX on 2026-11-05,
-                        # Alpaca held -216 orphaned shares absent in DB lots. The unidirectional reconciliation
-                        # ignored broker-held orphans, allowing an unmanaged short position to sit unprotected
-                        # overnight and crash -$15.2k next morning. Now bi-directional: cleans up ghost DB lots,
-                        # synchronizes split quantity mismatches, and immediately liquidates orphan broker positions.
-                        # SAFE ROLLBACK: Previous lines preserved below as comments.
-                        # -----------------------------------------------------------------------------
-                        # [PREVIOUS CODE - PRESERVED]:
-                        # if self._position_reconciliation_mismatch_streak >= 3:
-                        #     absent_at_broker = {s for s in unexplained_mismatches if s in db_syms and s not in broker_syms}
-                        #     if absent_at_broker:
-                        #         if hasattr(self.broker, "poll_fills"):
-                        #             try:
-                        #                 await self.broker.poll_fills()
-                        #             except Exception:
-                        #                 pass
-                        #         self._reconcile_positions(broker_positions)
-                        #         applog.info("engine.heartbeat", f"Broker truth position reconciliation restored for {absent_at_broker}; clearing stale lots.")
-                        # -----------------------------------------------------------------------------
-                        # [NEW CODE]:
-                        if self._position_reconciliation_mismatch_streak >= 3:
-                            if hasattr(self.broker, "poll_fills"):
-                                try:
-                                    await self.broker.poll_fills()
-                                except Exception:
-                                    pass
-
-                            # Case 1: Ghost DB lots (closed at broker, but lingered locally)
-                            absent_at_broker = {s for s in unexplained_mismatches if s in db_syms and s not in broker_syms}
-                            if absent_at_broker:
-                                self._reconcile_positions(broker_positions)
-                                for sym in absent_at_broker:
-                                    applog.warning(
-                                        "engine.reconciliation",
-                                        f"WARN_ORPHAN_DRAINED: Local ghost lot {sym} drained from portfolio lots; broker confirmed 0 position.",
-                                    )
-                                    if hasattr(self, "orphan_reconciliation_events") and isinstance(self.orphan_reconciliation_events, list):
-                                        self.orphan_reconciliation_events.append({
-                                            "timestamp": now.isoformat(),
-                                            "event": "WARN_ORPHAN_DRAINED",
-                                            "symbol": sym,
-                                            "details": "Local ghost lot drained from portfolio lots; broker confirmed 0 position.",
-                                        })
-                                applog.info("engine.heartbeat", f"Broker truth position reconciliation restored for {absent_at_broker}; clearing stale local lots.")
-
-                            # Case 2: Quantity mismatch on active positions (e.g. stock split or partial fill divergence)
-                            qty_mismatch = {s for s in unexplained_mismatches if s in broker_syms and s in db_syms}
-                            if qty_mismatch:
-                                self._reconcile_positions(broker_positions)
-                                applog.warning(
-                                    "engine.heartbeat",
-                                    f"Broker truth quantity resynchronized for {qty_mismatch}: "
-                                    f"broker={[broker_syms[s] for s in qty_mismatch]}, DB lots={[db_syms[s] for s in qty_mismatch]}."
-                                )
-
-                            # Case 3: Orphan positions held at broker with NO local lot (e.g. split remnants or external trades)
-                            orphan_at_broker = {s for s in unexplained_mismatches if s in broker_syms and s not in db_syms}
-                            if orphan_at_broker:
-                                self._reconcile_positions(broker_positions)
-                                for orphan_sym in orphan_at_broker:
-                                    lot = getattr(self.portfolio, "_lots", {}).get(orphan_sym) if self.portfolio else None
-                                    stop_val = getattr(lot, "stop_loss", None) if lot else "N/A"
-                                    applog.warning(
-                                        "engine.reconciliation",
-                                        f"WARN_ORPHAN_ADOPTED: Broker orphan {orphan_sym} (qty={broker_syms.get(orphan_sym)}) adopted into active portfolio lots with protective stop {stop_val}.",
-                                    )
-                                    if hasattr(self, "orphan_reconciliation_events") and isinstance(self.orphan_reconciliation_events, list):
-                                        self.orphan_reconciliation_events.append({
-                                            "timestamp": now.isoformat(),
-                                            "event": "WARN_ORPHAN_ADOPTED",
-                                            "symbol": orphan_sym,
-                                            "qty": broker_syms.get(orphan_sym),
-                                            "stop_loss": stop_val,
-                                            "details": f"Broker orphan adopted into active portfolio lots with protective stop {stop_val}.",
-                                        })
-                                    applog.error(
-                                        "engine.heartbeat",
-                                        f"CRITICAL: Orphan position at broker detected for {orphan_sym} (broker holds {broker_syms.get(orphan_sym)} with no active DB lot). "
-                                        f"Initiating immediate emergency guarded liquidation to prevent unmanaged overnight exposure."
-                                    )
-                                    try:
-                                        await self._close_position_guarded(orphan_sym, reason="orphan_broker_reconciliation_liquidation")
-                                        applog.warning(
-                                            "engine.reconciliation",
-                                            f"WARN_ORPHAN_DRAINED: Broker orphan {orphan_sym} drained via emergency guarded liquidation.",
-                                        )
-                                        if hasattr(self, "orphan_reconciliation_events") and isinstance(self.orphan_reconciliation_events, list):
-                                            self.orphan_reconciliation_events.append({
-                                                "timestamp": now.isoformat(),
-                                                "event": "WARN_ORPHAN_DRAINED",
-                                                "symbol": orphan_sym,
-                                                "details": "Broker orphan drained via emergency guarded liquidation.",
-                                            })
-                                    except Exception as exc:
-                                        applog.error("engine.heartbeat", f"Failed to liquidate orphan position {orphan_sym}: {exc}")
-                        # =============================================================================
-                        # =============================================================================
-
-                    else:
-
-                        applog.info(
-
-                            "engine.heartbeat",
-
-                            f"Transient position delta for {mismatched_syms} accounted for by in-flight open orders; awaiting fill completion",
-
-                        )
-
-                        # Do not increment streak for expected in-flight transitions
-
-                else:
-
-                    self._position_reconciliation_mismatch_streak = 0
+                        open_orders_for_recon = []
+                position_bad = await self._evaluate_position_reconciliation(
+                    broker_positions=broker_positions,
+                    lots=lots,
+                    open_orders=open_orders_for_recon,
+                    diagnostics=diagnostics,
+                    now=now,
+                )
+                # =============================================================================
 
             except Exception as exc:
 
