@@ -563,8 +563,25 @@ class RiskConfig(BaseModel):
     # (none - new fields added)
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    max_gross_leverage: float = Field(1.5, ge=0.5, le=4.0)
-    min_buying_power_reserve: float = Field(2500.0, ge=0.0, le=1_000_000.0)
+    # =============================================================================
+    # [MODIFIED 2026-12-19]: Calibrate Profit-Preserving Leverage & BP Reserve (RC-5A)
+    # ORIGINAL INTENT: Defaulted max_gross_leverage=1.5 and min_buying_power_reserve=2500.0
+    #   to prevent ~2.0x margin exhaustion and 40310000 BP rejections.
+    # REASON FOR CHANGE: Historical replay proved 1.5x blocked 59 DB trades in [1.5x, 2.0x)
+    #   (61.0% WR, +$2,105.37 net profit) and cut Dec 18 FIFO profit by -$227.27 (-28.2%).
+    #   2.0x matches the natural ceiling of Dec 17 (+$2,696.14) and Dec 18 (+$806.27; 0
+    #   blocked trades, +$2.38 saved) with 0 historical DB trades >=2.00x. Reserve $1,000
+    #   matches the engine heartbeat low-BP threshold and prevents <$1,000 40310000 rejects.
+    # SAFE ROLLBACK: Previous 1.5 / 2500.0 lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_gross_leverage: float = Field(1.5, ge=0.5, le=4.0)
+    # min_buying_power_reserve: float = Field(2500.0, ge=0.0, le=1_000_000.0)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    max_gross_leverage: float = Field(2.0, ge=0.5, le=4.0)
+    min_buying_power_reserve: float = Field(1000.0, ge=0.0, le=1_000_000.0)
+    # =============================================================================
     # =============================================================================
     enable_native_bracket_targets: bool = Field(False)
     use_or_midpoint_stop: bool = Field(False)
@@ -1172,8 +1189,20 @@ class Settings(BaseSettings):
     # (none - new fields added)
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    max_gross_leverage: float = Field(1.5, validation_alias="MAX_GROSS_LEVERAGE")
-    min_buying_power_reserve: float = Field(2500.0, validation_alias="MIN_BUYING_POWER_RESERVE")
+    # =============================================================================
+    # [MODIFIED 2026-12-19]: Align Settings Aliases to 2.0x / $1,000 (RC-5A)
+    # ORIGINAL INTENT: Forwarded MAX_GROSS_LEVERAGE=1.5 and MIN_BUYING_POWER_RESERVE=2500.0.
+    # REASON FOR CHANGE: Preserve historical [1.5x, 2.0x) profitable trades (+$2,105.37 DB).
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_gross_leverage: float = Field(1.5, validation_alias="MAX_GROSS_LEVERAGE")
+    # min_buying_power_reserve: float = Field(2500.0, validation_alias="MIN_BUYING_POWER_RESERVE")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    max_gross_leverage: float = Field(2.0, validation_alias="MAX_GROSS_LEVERAGE")
+    min_buying_power_reserve: float = Field(1000.0, validation_alias="MIN_BUYING_POWER_RESERVE")
+    # =============================================================================
     # =============================================================================
 
     enable_native_bracket_targets: bool = Field(False, validation_alias="ENABLE_NATIVE_BRACKET_TARGETS")

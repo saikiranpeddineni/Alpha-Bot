@@ -1761,11 +1761,31 @@ class RiskManager:
             #     applog.info("risk", f"Legacy dynamic asset {symbol}: scaling risk by 0.75 to {effective_risk_pct:.4f}%")
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Restore legacy_dynamic Risk Scale to 0.75x (RC-5B Revert)
+            # ORIGINAL INTENT: Lowered legacy_dynamic from 0.75x to 0.50x to match unscored
+            #   explicit_scanner symbols after Dec 18 WOLF #3.
+            # REASON FOR CHANGE: Matching all 11 Legacy dynamic asset DB trades in app.log
+            #   (6W/5L: PANW +$421.44, WOLF +$492.90/+$271.03, TQQQ +$145.86, NVDL +$18.73,
+            #   ADI +$5.62) proved 0.75x made +$1,083.51 vs +$722.34 at 0.50x (-$361.17
+            #   profit drag; still -$217.95 worse even including Dec 18 WOLF #3 -$429.66).
+            #   Restore 0.75x so previous profits are never restricted.
+            # SAFE ROLLBACK: Previous 0.50x lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # elif legacy_dynamic:
+            #
+            #     effective_risk_pct *= 0.50
+            #
+            #     applog.info("risk", f"Legacy dynamic asset {symbol}: scaling risk by 0.50 to {effective_risk_pct:.4f}%")
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             elif legacy_dynamic:
 
-                effective_risk_pct *= 0.50
+                effective_risk_pct *= 0.75
 
-                applog.info("risk", f"Legacy dynamic asset {symbol}: scaling risk by 0.50 to {effective_risk_pct:.4f}%")
+                applog.info("risk", f"Legacy dynamic asset {symbol}: scaling risk by 0.75 to {effective_risk_pct:.4f}%")
+            # =============================================================================
             # =============================================================================
 
 

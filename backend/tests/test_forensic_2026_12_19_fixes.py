@@ -491,26 +491,27 @@ async def test_rc4_cancel_all_polls_pending_cancel_until_empty(monkeypatch):
 def test_rc5_gross_leverage_cap_and_bp_reserve_prevent_overextension(open_clock):
     settings = Settings(mode="paper")
     rc = settings.risk_config()
-    assert rc.max_gross_leverage == 1.5
-    assert rc.min_buying_power_reserve == 2500.0
+    assert rc.max_gross_leverage == 2.0
+    assert rc.min_buying_power_reserve == 1000.0
 
     bars = enrich(make_bars(120, price=500.0))
     px = float(bars["close"].iloc[-1])
     rm = RiskManager(
         RiskConfig(
             risk_per_trade_pct=2.0,
-            max_gross_leverage=1.5,
-            min_buying_power_reserve=2500.0,
+            max_gross_leverage=2.0,
+            min_buying_power_reserve=1000.0,
             max_position_pct=25.0,
             enable_monte_carlo_gate=False,
         ),
         open_clock,
     )
+    # Already $190k gross on $100k equity -> $10k headroom under 2.0x cap (preserves [1.5x, 2.0x) winners!)
     ctx = AccountContext(
         equity=100_000.0,
-        cash=-40_000.0,
+        cash=-90_000.0,
         buying_power=40_000.0,
-        positions=[Position(symbol="AAPL", qty=700.0, avg_entry_price=200.0, market_price=200.0)],  # $140k gross already
+        positions=[Position(symbol="AAPL", qty=950.0, avg_entry_price=200.0, market_price=200.0)],
         day_pnl=0.0,
         session_start_equity=100_000.0,
         peak_equity=100_000.0,
@@ -529,13 +530,13 @@ def test_rc5_gross_leverage_cap_and_bp_reserve_prevent_overextension(open_clock)
         reason="test",
     )
     decision = rm.evaluate_entry(sig, ctx, bars, now=MID_SESSION)
-    # Only $10k gross headroom remains ($150k - $140k)
+    # Only $10k gross headroom remains ($200k - $190k)
     assert decision.approved, decision.reason
     assert decision.order is not None
     assert decision.order.qty <= int(10_000.0 / px)
 
 
-def test_rc5_legacy_dynamic_scales_to_half_risk_consistent_with_scanner(open_clock):
+def test_rc5_legacy_dynamic_preserves_profit_075x_scaling(open_clock):
     cfg = RiskConfig(
         risk_per_trade_pct=1.5,
         max_position_pct=50.0,
@@ -573,8 +574,8 @@ def test_rc5_legacy_dynamic_scales_to_half_risk_consistent_with_scanner(open_clo
     decision = rm.evaluate_entry(sig_legacy, ctx, bars, now=MID_SESSION)
     assert decision.approved, decision.reason
     assert decision.order is not None
-    # 1.5% * 0.50 = 0.75% of $100k = $750 / $1 stop = 750 shares (NOT 1125 from old 0.75x)
-    assert decision.order.qty == 750
+    # 1.5% * 0.75 = 1.125% of $100k = $1,125 / $1 stop = 1,125 shares (preserves prior winners!)
+    assert decision.order.qty == 1125
 
 
 def test_rc5_reconcile_dec18_db_dry_run_and_apply_on_temp_db(tmp_path):
