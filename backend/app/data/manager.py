@@ -7,6 +7,7 @@ cache used by backtests and ML training.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,7 +23,19 @@ from app.data.base import (
     empty_bars,
     resample_bars,
 )
-from app.data.session_coverage import validate_requested_session_coverage
+# =============================================================================
+# [MODIFIED 2026-12-20]: Import _expected_sessions for Non-Replay IEX Cache Check
+# ORIGINAL INTENT: Only imported validate_requested_session_coverage for strict 95% checks.
+# REASON FOR CHANGE: Live non-replay Stage 3 ML validation over DataFeed.IEX uses session
+#   awareness without weakening strict validate_requested_session_coverage for Replay/training.
+# SAFE ROLLBACK: Previous import preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# from app.data.session_coverage import validate_requested_session_coverage
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+from app.data.session_coverage import _expected_sessions, validate_requested_session_coverage
+# =============================================================================
 from app.data.store import BarCache
 from app.data.synthetic import SyntheticProvider
 
@@ -67,11 +80,42 @@ class DataManager:
     # ---- live rolling frames ----
 
     async def warmup(self, symbols: list[str], lookback_bars: int = 800) -> None:
+        # =============================================================================
+        # [MODIFIED 2026-12-20]: Skip Already-Warm Core Anchors (^VIX, SPY, QQQ) on Incremental Warmup
+        # ORIGINAL INTENT: Always appended ^VIX, SPY, QQQ so market regime context was populated
+        #   regardless of which watchlist symbols were passed.
+        # REASON FOR CHANGE: On every intraday watchlist churn, warmup() re-fetched 2000 bars each
+        #   for ^VIX, SPY, and QQQ even when already warm and fresh (~4-6s + 3 calls per refresh).
+        #   Now skips anchors not explicitly requested when their cached frame is non-empty and
+        #   fresh (< 600s since last closed bar).
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # extended = list(symbols)
+        # if not self.is_synthetic:
+        #     for v in ["^VIX", "SPY", "QQQ"]:
+        #         if v not in extended:
+        #             extended.append(v)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        requested_upper = {s.upper() for s in symbols}
         extended = list(symbols)
         if not self.is_synthetic:
+            now_utc = datetime.now(UTC)
             for v in ["^VIX", "SPY", "QQQ"]:
+                if v in requested_upper:
+                    continue
+                existing_df = self._frames.get(v)
+                last_ts = self._last_closed_ts.get(v)
+                if existing_df is not None and not existing_df.empty and last_ts is not None:
+                    last_dt = last_ts.to_pydatetime() if hasattr(last_ts, "to_pydatetime") else last_ts
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=UTC)
+                    if (now_utc - last_dt).total_seconds() < 600.0:
+                        continue
                 if v not in extended:
                     extended.append(v)
+        # =============================================================================
         for symbol in extended:
             symbol = symbol.upper()
             try:
@@ -285,6 +329,63 @@ class DataManager:
             cached_df=cached_df,
         )
 
+    # =============================================================================
+    # [MODIFIED 2026-12-20]: Non-Replay IEX Cache Usability Helper for Live Scanner ML
+    # ORIGINAL INTENT: All prefer_cache reads used strict 95% XNYS completeness / 5-min gap checks
+    #   built for immutable backtest replay integrity.
+    # REASON FOR CHANGE: Live DataFeed.IEX 1Min bars routinely print below 95% per day (WOLF 58.5%,
+    #   HUT 77.2%, ZS 81.3%, BABA 84.6%, CSCO 90.0%, COIN 90.5%), causing every 15-min Stage 3 scan
+    #   to re-download 20 days of 1Min history for ~46-57 symbols (242s bottleneck). This helper is
+    #   ONLY consulted when relaxed_iex_cache=True under default (non-immutable, non-synthetic) policy,
+    #   keeping Replay/training strict.
+    # SAFE ROLLBACK: Remove helper and set relaxed_iex_cache=False default behavior only.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # (No relaxed IEX helper existed; every caller ran validate_cache_coverage unconditionally.)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    def _is_relaxed_iex_cache_usable(
+        self,
+        symbol: str,  # noqa: ARG002
+        timeframe: str,
+        start: datetime,
+        end: datetime,
+        cached_df: pd.DataFrame,
+        *,
+        min_bars: int = 500,
+        min_session_presence_ratio: float = 0.75,
+        min_total_bar_ratio: float = 0.40,
+        max_tail_lag_secs: float = 7200.0,
+    ) -> bool:
+        """Accept recent IEX-sparse 1Min cache for non-replay live scanner ML lookbacks."""
+        if timeframe != "1Min" or cached_df.empty or len(cached_df) < min_bars:
+            return False
+        sessions = _expected_sessions(start, end)
+        if not sessions:
+            return True
+        from zoneinfo import ZoneInfo
+
+        et_index = cached_df.index.tz_convert(ZoneInfo("America/New_York"))
+        cached_dates = set(et_index.date)
+        present_sessions = sum(1 for session_date, _ in sessions if session_date in cached_dates)
+        required_sessions = max(1, int(len(sessions) * min_session_presence_ratio))
+        if present_sessions < required_sessions:
+            return False
+        total_expected = sum(len(expected) for _, expected in sessions)
+        if total_expected > 0:
+            expected_all = sessions[0][1]
+            if len(sessions) > 1:
+                expected_all = expected_all.append([exp for _, exp in sessions[1:]])
+            actual_in_expected = len(et_index.unique().intersection(expected_all))
+            if actual_in_expected < min_total_bar_ratio * total_expected:
+                return False
+        latest_expected_utc = sessions[-1][1][-1].tz_convert("UTC")
+        latest_cached_utc = cached_df.index[-1].tz_convert("UTC")
+        if (latest_expected_utc - latest_cached_utc).total_seconds() > max_tail_lag_secs:
+            return False
+        return True
+    # =============================================================================
+
     def _record_provenance(
         self,
         symbol: str,
@@ -330,6 +431,7 @@ class DataManager:
         end: datetime,
         prefer_cache: bool = True,
         cache_policy: str | None = None,
+        relaxed_iex_cache: bool = False,
     ) -> pd.DataFrame:
         """Range fetch with cache-first reads and automatic cache writes.
 
@@ -356,7 +458,21 @@ class DataManager:
                     self.validate_cache_coverage(symbol, timeframe, start, end, cached)
                     span_ok = True
                 except HistoricalDataCoverageError:
-                    span_ok = False
+                    # =============================================================================
+                    # [MODIFIED 2026-12-20]: Optional Relaxed IEX Cache Check (Live Non-Replay Only)
+                    # ORIGINAL INTENT: Any strict 95% coverage miss triggered a full live network download.
+                    # REASON FOR CHANGE: Live Stage 3 ML lookbacks tolerate IEX sparsity when fresh.
+                    # SAFE ROLLBACK: Default relaxed_iex_cache=False preserves original strict behavior.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # span_ok = False
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    span_ok = bool(
+                        relaxed_iex_cache
+                        and self._is_relaxed_iex_cache_usable(symbol, timeframe, start, end, cached)
+                    )
+                    # =============================================================================
                 if span_ok:
                     self._record_provenance(symbol, "cache", None, cached)
                     return cached
@@ -403,6 +519,7 @@ class DataManager:
         end: datetime,
         prefer_cache: bool = True,
         cache_policy: str | None = None,
+        relaxed_iex_cache: bool = False,
     ) -> dict[str, pd.DataFrame]:
         """Batched range fetch with cache-first reads and automatic cache writes."""
         out: dict[str, pd.DataFrame] = {}
@@ -424,16 +541,75 @@ class DataManager:
             for s in default_symbols:
                 out[s] = await self.history(s, timeframe, start, end, prefer_cache, policy)
         else:
+            # =============================================================================
+            # [MODIFIED 2026-12-20]: Offload BarCache I/O to Thread Pool + Optional IEX Tolerance
+            # ORIGINAL INTENT: Queried and upserted SQLite BarCache synchronously on the event loop
+            #   and required strict 95% XNYS completeness on every batched cache read.
+            # REASON FOR CHANGE: Dec 18 Stage 3 missed ~46-57 IEX symbols per scan, running ~3.5s+
+            #   of synchronous SQLite I/O on the event loop alongside rate-limit contention.
+            #   Offloading query/upsert keeps poll/watchdog ticks responsive, while relaxed_iex_cache
+            #   (default False) prevents re-fetching already-cached fresh IEX bars in live Stage 3.
+            # SAFE ROLLBACK: The original code is preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # for s in default_symbols:
+            #     if prefer_cache:
+            #         cached = self.cache.query(s, timeframe, start, end)
+            #         if not cached.empty:
+            #             try:
+            #                 self.validate_cache_coverage(s, timeframe, start, end, cached)
+            #                 out[s] = cached
+            #                 self._record_provenance(s, "cache", None, cached)
+            #             except HistoricalDataCoverageError:
+            #                 missing_symbols.append(s)
+            #         else:
+            #             missing_symbols.append(s)
+            #     else:
+            #         missing_symbols.append(s)
+            #
+            # if missing_symbols:
+            #     if hasattr(self.provider, "get_multi_bars"):
+            #         try:
+            #             network_data = await self.provider.get_multi_bars(missing_symbols, timeframe, start=start, end=end)
+            #             for s in missing_symbols:
+            #                 df = network_data.get(s, empty_bars())
+            #                 if df.empty:
+            #                     cached = self.cache.query(s, timeframe, start, end)
+            #                     if not cached.empty:
+            #                         out[s] = cached
+            #                         self._record_provenance(s, "cache", None, cached)
+            #                     else:
+            #                         out[s] = empty_bars()
+            #                         self._record_provenance(s, "network", self.provider.name, empty_bars())
+            #                 else:
+            #                     self.cache.upsert(s, timeframe, df)
+            #                     out[s] = df
+            #                     self._record_provenance(s, "network", self.provider.name, df)
+            #         except Exception as exc:
+            #             applog.error("data", f"Batched history fetch failed: {exc}. Falling back to sequential.")
+            #             for s in missing_symbols:
+            #                 out[s] = await self.history(s, timeframe, start, end, prefer_cache, policy)
+            #     else:
+            #         for s in missing_symbols:
+            #             out[s] = await self.history(s, timeframe, start, end, prefer_cache, policy)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             for s in default_symbols:
                 if prefer_cache:
-                    cached = self.cache.query(s, timeframe, start, end)
+                    cached = await asyncio.to_thread(self.cache.query, s, timeframe, start, end)
                     if not cached.empty:
                         try:
                             self.validate_cache_coverage(s, timeframe, start, end, cached)
                             out[s] = cached
                             self._record_provenance(s, "cache", None, cached)
                         except HistoricalDataCoverageError:
-                            missing_symbols.append(s)
+                            if relaxed_iex_cache and self._is_relaxed_iex_cache_usable(
+                                s, timeframe, start, end, cached
+                            ):
+                                out[s] = cached
+                                self._record_provenance(s, "cache", None, cached)
+                            else:
+                                missing_symbols.append(s)
                     else:
                         missing_symbols.append(s)
                 else:
@@ -446,7 +622,7 @@ class DataManager:
                         for s in missing_symbols:
                             df = network_data.get(s, empty_bars())
                             if df.empty:
-                                cached = self.cache.query(s, timeframe, start, end)
+                                cached = await asyncio.to_thread(self.cache.query, s, timeframe, start, end)
                                 if not cached.empty:
                                     out[s] = cached
                                     self._record_provenance(s, "cache", None, cached)
@@ -454,19 +630,26 @@ class DataManager:
                                     out[s] = empty_bars()
                                     self._record_provenance(s, "network", self.provider.name, empty_bars())
                             else:
-                                self.cache.upsert(s, timeframe, df)
+                                await asyncio.to_thread(self.cache.upsert, s, timeframe, df)
                                 out[s] = df
                                 self._record_provenance(s, "network", self.provider.name, df)
                     except Exception as exc:
                         applog.error("data", f"Batched history fetch failed: {exc}. Falling back to sequential.")
                         for s in missing_symbols:
-                            out[s] = await self.history(s, timeframe, start, end, prefer_cache, policy)
+                            out[s] = await self.history(
+                                s, timeframe, start, end, prefer_cache, policy, relaxed_iex_cache=relaxed_iex_cache
+                            )
                 else:
                     for s in missing_symbols:
-                        out[s] = await self.history(s, timeframe, start, end, prefer_cache, policy)
+                        out[s] = await self.history(
+                            s, timeframe, start, end, prefer_cache, policy, relaxed_iex_cache=relaxed_iex_cache
+                        )
+            # =============================================================================
 
         for s in yahoo_symbols:
-            out[s] = await self.history(s, timeframe, start, end, prefer_cache, policy)
+            out[s] = await self.history(
+                s, timeframe, start, end, prefer_cache, policy, relaxed_iex_cache=relaxed_iex_cache
+            )
 
         return out
 

@@ -1902,7 +1902,37 @@ class TradingEngine(
             #         )
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if not _is_replay:
+            # =============================================================================
+            # [MODIFIED 2026-12-20]: Gate Per-Symbol 180s Watchdog on Open Grace (minutes_since_open >= 3)
+            # ORIGINAL INTENT: Marked feeds DATA_STALE after 180s during regular session and added them
+            #   to _data_gap_symbols (blocking new entries at engine.py:2402) to detect stalled live feeds.
+            # REASON FOR CHANGE: Unlike the global stall watchdog (L1939-1940), the per-symbol loop lacked
+            #   minutes_since_open >= 3. On Dec 18 at 09:30:27 ET (before the 09:30 bar closed at 09:31:03 ET),
+            #   stale pre-market timestamps immediately tripped DATA_STALE on 8 symbols (INTC, CLSK, META,
+            #   QQQ, NVDL, NVDA, AMD, WOLF) and blocked entry evaluation.
+            # SAFE ROLLBACK: The original code is preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if not _is_replay:
+            #     for sym in active_symbols:
+            #         sym_upper = sym.upper()
+            #         last_received = self.last_bar_received_at.get(sym_upper)
+            #         if last_received is not None:
+            #             feed_age = (now - last_received).total_seconds()
+            #             if feed_age > 180.0:
+            #                 if self.feed_staleness_status.get(sym_upper) != "DATA_STALE":
+            #                     applog.warning(
+            #                         "engine.watchdog",
+            #                         f"Feed for {sym_upper} marked DATA_STALE (last bar {feed_age:.0f}s ago > 180s).",
+            #                     )
+            #                 self.feed_staleness_status[sym_upper] = "DATA_STALE"
+            #                 self._data_gap_symbols.add(sym_upper)
+            #             else:
+            #                 self.feed_staleness_status[sym_upper] = "OK"
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            minutes_since_open_sym = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
+            if not _is_replay and minutes_since_open_sym >= 3:
                 for sym in active_symbols:
                     sym_upper = sym.upper()
                     last_received = self.last_bar_received_at.get(sym_upper)
@@ -1918,6 +1948,7 @@ class TradingEngine(
                             self._data_gap_symbols.add(sym_upper)
                         else:
                             self.feed_staleness_status[sym_upper] = "OK"
+            # =============================================================================
 
             # Global stall watchdog (> 180s across all active feeds during market hours)
             # =============================================================================
@@ -1964,10 +1995,27 @@ class TradingEngine(
                             "Market data feeds resumed. Restoring engine from SAFE_MODE to NORMAL.",
                         )
         else:
-            # Outside regular session: clear all gap flags and history to prevent multi-day bleed
+            # =============================================================================
+            # [MODIFIED 2026-12-20]: Clear last_bar_received_at Outside Regular Session
+            # ORIGINAL INTENT: Cleared _data_gap_symbols, _last_data_bar_ts, and feed_staleness_status
+            #   outside regular hours to prevent multi-day bleed.
+            # REASON FOR CHANGE: Pre-market timestamps remained in last_bar_received_at and carried
+            #   across the 09:30 ET bell into the per-symbol DATA_STALE watchdog.
+            # SAFE ROLLBACK: The original code is preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # # Outside regular session: clear all gap flags and history to prevent multi-day bleed
+            # self._data_gap_symbols.clear()
+            # self._last_data_bar_ts.clear()
+            # self.feed_staleness_status.clear()
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Outside regular session: clear all gap flags and history to prevent multi-day/pre-market bleed
             self._data_gap_symbols.clear()
             self._last_data_bar_ts.clear()
+            self.last_bar_received_at.clear()
             self.feed_staleness_status.clear()
+            # =============================================================================
         # =============================================================================
 
 
@@ -5785,13 +5833,51 @@ class TradingEngine(
 
                 # [NEW CODE]:
 
+                # =============================================================================
+                # [MODIFIED 2026-12-20]: Sync Watchdog State & Post-Warmup Clock on Watchlist Churn
+                # ORIGINAL INTENT: Reset _last_data_bar_ts and _data_gap_symbols on to_add/to_remove so
+                #   re-added symbols would not immediately trigger #86 gaps.
+                # REASON FOR CHANGE: Left last_bar_received_at and feed_staleness_status untouched and
+                #   used pre-scan effective_now (up to 310s stale). On Dec 18, re-added symbols like
+                #   NVDL (782s), SPCX/CRWV/SOXS (993s), CRDO/COIN (4538s), and HUT (9045s) immediately
+                #   tripped phantom DATA_STALE alarms seconds after warmup and blocked entries.
+                # SAFE ROLLBACK: The original code is preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # for sym_added in to_add:
+                #
+                #     sym_u = sym_added.upper()
+                #
+                #     self._last_data_bar_ts[sym_u] = effective_now
+                #
+                #     self._data_gap_symbols.discard(sym_u)
+                #
+                # for sym_removed in to_remove:
+                #
+                #     sym_u = sym_removed.upper()
+                #
+                #     self._last_data_bar_ts.pop(sym_u, None)
+                #
+                #     self._data_gap_symbols.discard(sym_u)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                post_warmup_now = as_of or (self.clock.now_utc() if hasattr(self, "clock") else utcnow())
+
                 for sym_added in to_add:
 
                     sym_u = sym_added.upper()
 
-                    self._last_data_bar_ts[sym_u] = effective_now
+                    self._last_data_bar_ts[sym_u] = post_warmup_now
 
                     self._data_gap_symbols.discard(sym_u)
+
+                    if hasattr(self, "last_bar_received_at"):
+
+                        self.last_bar_received_at[sym_u] = post_warmup_now
+
+                    if hasattr(self, "feed_staleness_status"):
+
+                        self.feed_staleness_status[sym_u] = "OK"
 
                 for sym_removed in to_remove:
 
@@ -5800,6 +5886,15 @@ class TradingEngine(
                     self._last_data_bar_ts.pop(sym_u, None)
 
                     self._data_gap_symbols.discard(sym_u)
+
+                    if hasattr(self, "last_bar_received_at"):
+
+                        self.last_bar_received_at.pop(sym_u, None)
+
+                    if hasattr(self, "feed_staleness_status"):
+
+                        self.feed_staleness_status.pop(sym_u, None)
+                # =============================================================================
 
                 if to_add or to_remove:
 
@@ -6160,6 +6255,38 @@ class TradingEngine(
                 if self.data is not None:
 
                     await self.data.warmup(triggered)
+
+                # =============================================================================
+                # [MODIFIED 2026-12-20]: Reset Watchdog Timestamps for Event-Monitor Additions
+                # ORIGINAL INTENT: Event-monitor momentum surges warmed up triggered symbols and added
+                #   them to the watchlist without resetting per-symbol watchdog/gap timestamps.
+                # REASON FOR CHANGE: If a triggered symbol had been removed earlier in the session, its
+                #   stale last_bar_received_at or _last_data_bar_ts would immediately trip DATA_STALE
+                #   and block entry evaluation.
+                # SAFE ROLLBACK: The original code is preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # (No watchdog timestamp reset ran after self.data.warmup(triggered))
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                event_post_warmup_now = self.clock.now_utc() if hasattr(self, "clock") else utcnow()
+
+                for sym_ev in triggered:
+
+                    sym_u = sym_ev.upper()
+
+                    self._last_data_bar_ts[sym_u] = event_post_warmup_now
+
+                    self._data_gap_symbols.discard(sym_u)
+
+                    if hasattr(self, "last_bar_received_at"):
+
+                        self.last_bar_received_at[sym_u] = event_post_warmup_now
+
+                    if hasattr(self, "feed_staleness_status"):
+
+                        self.feed_staleness_status[sym_u] = "OK"
+                # =============================================================================
 
                 self.publish("status", self.status())
 

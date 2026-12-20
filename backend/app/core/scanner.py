@@ -20,6 +20,7 @@ Safety gates:
 from __future__ import annotations
 
 import asyncio
+import inspect
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -790,68 +791,134 @@ class MarketScanner:
         start = end - timedelta(days=20)
         semaphore = asyncio.Semaphore(_ML_CONCURRENCY)
 
+        # =============================================================================
+        # [MODIFIED 2026-12-20]: Batch Stage 3 History via multi_history + Offload build_training_set
+        # ORIGINAL INTENT: Fetched 20 days of 1Min bars sequentially per symbol via self.data.history()
+        #   and built TA/ML training features synchronously on the event loop thread.
+        # REASON FOR CHANGE: Dec 18 Stage 3 took 242.4s (20:01:26 -> 20:05:29 IST) due to ~46-57
+        #   per-symbol IEX cache-miss downloads competing for the 150/min rate limiter, plus ~6-8s
+        #   of sync build_training_set() blocking the event loop (starving QQQ/SPY polls for 246s).
+        #   Now batch-loads via multi_history (using relaxed_iex_cache ONLY for live non-replay scans
+        #   when supported) and runs build_training_set + RF CV together in asyncio.to_thread().
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # async def _validate(candidate: dict) -> dict:
+        #     async with semaphore:
+        #         symbol = candidate["symbol"]
+        #         try:
+        #             df = await self.data.history(symbol, "1Min", start, end, prefer_cache=True)
+        #             if df.index.has_duplicates:
+        #                 df = df[~df.index.duplicated(keep="last")]
+        #             if len(df) < 500:
+        #                 candidate["auc"] = 0.0
+        #                 return candidate
+        #
+        #             X, y, _ = build_training_set(df)
+        #             if len(X) < 100:
+        #                 candidate["auc"] = 0.0
+        #                 return candidate
+        #
+        #             if y.nunique() < 2:
+        #                 candidate["auc"] = 0.55
+        #                 return candidate
+        #
+        #             def _train_and_evaluate(X_sync, y_sync):
+        #                 tscv_sync = TimeSeriesSplit(n_splits=3)
+        #                 aucs_sync = []
+        #                 for train_idx, val_idx in tscv_sync.split(X_sync):
+        #                     y_train = y_sync.iloc[train_idx]
+        #                     if y_train.nunique() < 2:
+        #                         continue
+        #                     model = RandomForestClassifier(
+        #                         n_estimators=50, max_depth=5, min_samples_leaf=10,
+        #                         random_state=42, n_jobs=1,
+        #                     )
+        #                     model.fit(X_sync.iloc[train_idx][FEATURE_COLUMNS], y_train)
+        #                     probs = model.predict_proba(X_sync.iloc[val_idx][FEATURE_COLUMNS])[:, 1]
+        #                     try:
+        #                         aucs_sync.append(roc_auc_score(y_sync.iloc[val_idx], probs))
+        #                     except ValueError:
+        #                         continue
+        #                 return float(np.mean(aucs_sync)) if aucs_sync else 0.0
+        #
+        #             candidate["auc"] = await asyncio.to_thread(_train_and_evaluate, X, y)
+        #         except Exception as exc:
+        #             applog.error("scanner", f"ML validation failed for {symbol}: {exc}")
+        #             candidate["auc"] = 0.0
+        #         return candidate
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        multi_1m: dict[str, pd.DataFrame] = {}
+        stage3_symbols = [str(c["symbol"]).upper() for c in candidates if c.get("symbol")]
+        if stage3_symbols and hasattr(self.data, "multi_history"):
+            try:
+                mh = self.data.multi_history
+                mh_kwargs: dict[str, object] = {"prefer_cache": True}
+                if as_of is None:
+                    se = getattr(mh, "side_effect", None)
+                    sig_target = se if callable(se) else mh
+                    try:
+                        sig = inspect.signature(sig_target)
+                        if "relaxed_iex_cache" in sig.parameters or any(
+                            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        ):
+                            mh_kwargs["relaxed_iex_cache"] = True
+                    except (TypeError, ValueError):
+                        pass
+                res_1m = await mh(stage3_symbols, "1Min", start, end, **mh_kwargs)
+                if isinstance(res_1m, dict):
+                    multi_1m = {str(k).upper(): v for k, v in res_1m.items()}
+            except Exception as exc:
+                applog.error("scanner", f"Stage 3 multi_history batch fetch failed: {exc}")
+
+        def _build_and_score_sync(df_sync: pd.DataFrame) -> float:
+            X_sync, y_sync, _ = build_training_set(df_sync)
+            if len(X_sync) < 100:
+                return 0.0
+            if y_sync.nunique() < 2:
+                # Audit Fix: Target class imbalance implies massive one-sided trend.
+                # Do not kill it with AUC 0.0, give it a passing baseline so the main NN can evaluate.
+                return 0.55
+            tscv_sync = TimeSeriesSplit(n_splits=3)
+            aucs_sync = []
+            for train_idx, val_idx in tscv_sync.split(X_sync):
+                y_train = y_sync.iloc[train_idx]
+                if y_train.nunique() < 2:
+                    continue
+                model = RandomForestClassifier(
+                    n_estimators=50, max_depth=5, min_samples_leaf=10,
+                    random_state=42, n_jobs=1,
+                )
+                model.fit(X_sync.iloc[train_idx][FEATURE_COLUMNS], y_train)
+                probs = model.predict_proba(X_sync.iloc[val_idx][FEATURE_COLUMNS])[:, 1]
+                try:
+                    aucs_sync.append(roc_auc_score(y_sync.iloc[val_idx], probs))
+                except ValueError:
+                    continue
+            return float(np.mean(aucs_sync)) if aucs_sync else 0.0
+
         async def _validate(candidate: dict) -> dict:
             async with semaphore:
                 symbol = candidate["symbol"]
+                sym_u = str(symbol).upper()
                 try:
-                    # =============================================================================
-                    # [MODIFIED 2026-10-26]: Deduplicate History Index in Scanner ML Validation
-                    # ORIGINAL INTENT: Fetched bar history from self.data.history and checked length directly.
-                    # REASON FOR CHANGE: If live data feeds or multi-provider caches return duplicate timestamp labels,
-                    # downstream build_training_set and feature indexing crash with 'cannot reindex on an axis with duplicate labels'.
-                    # Deduplicating the DatetimeIndex guarantees clean feature extraction and ML model training.
-                    # SAFE ROLLBACK: The original code is preserved below as comments.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    #                     df = await self.data.history(symbol, "1Min", start, end, prefer_cache=True)
-                    #                     if len(df) < 500:
-                    #                         candidate["auc"] = 0.0
-                    #                         return candidate
-                    # -----------------------------------------------------------------------------
-                    # [NEW CODE]:
-                    df = await self.data.history(symbol, "1Min", start, end, prefer_cache=True)
+                    if sym_u in multi_1m:
+                        df = multi_1m[sym_u]
+                    else:
+                        df = await self.data.history(symbol, "1Min", start, end, prefer_cache=True)
                     if df.index.has_duplicates:
                         df = df[~df.index.duplicated(keep="last")]
                     if len(df) < 500:
                         candidate["auc"] = 0.0
                         return candidate
-                    # =============================================================================
 
-                    X, y, _ = build_training_set(df)
-                    if len(X) < 100:
-                        candidate["auc"] = 0.0
-                        return candidate
-
-                    if y.nunique() < 2:
-                        # Audit Fix: Target class imbalance implies massive one-sided trend.
-                        # Do not kill it with AUC 0.0, give it a passing baseline so the main NN can evaluate.
-                        candidate["auc"] = 0.55
-                        return candidate
-
-                    def _train_and_evaluate(X_sync, y_sync):
-                        tscv_sync = TimeSeriesSplit(n_splits=3)
-                        aucs_sync = []
-                        for train_idx, val_idx in tscv_sync.split(X_sync):
-                            y_train = y_sync.iloc[train_idx]
-                            if y_train.nunique() < 2:
-                                continue
-                            model = RandomForestClassifier(
-                                n_estimators=50, max_depth=5, min_samples_leaf=10,
-                                random_state=42, n_jobs=1,
-                            )
-                            model.fit(X_sync.iloc[train_idx][FEATURE_COLUMNS], y_train)
-                            probs = model.predict_proba(X_sync.iloc[val_idx][FEATURE_COLUMNS])[:, 1]
-                            try:
-                                aucs_sync.append(roc_auc_score(y_sync.iloc[val_idx], probs))
-                            except ValueError:
-                                continue
-                        return float(np.mean(aucs_sync)) if aucs_sync else 0.0
-
-                    candidate["auc"] = await asyncio.to_thread(_train_and_evaluate, X, y)
+                    candidate["auc"] = await asyncio.to_thread(_build_and_score_sync, df)
                 except Exception as exc:
                     applog.error("scanner", f"ML validation failed for {symbol}: {exc}")
                     candidate["auc"] = 0.0
                 return candidate
+        # =============================================================================
 
         results = await asyncio.gather(*[_validate(c) for c in candidates])
         return list(results)
