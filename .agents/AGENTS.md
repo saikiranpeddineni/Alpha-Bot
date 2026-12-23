@@ -73,3 +73,16 @@ Always:
 
 These rules are mandatory and should be followed for every development session unless I explicitly override them.
 
+---
+
+# Backtest & Retest Rules (Mandatory)
+
+## Per-Session Traded Ticker Parity
+
+1. Whenever retesting or backtesting recent sessions (e.g. "retest the last 10 sessions"), **backtest each session with the exact set of tickers traded on that day's paper session from `data/alphadesk.db`**.
+   - Derive each session's ticker list as the **union** of `trades.symbol` and filled/partially filled `orders.symbol` for that session date (so tickers whose partial/losing fills were omitted from `trades` are never dropped from the test).
+   - Keep `use_dynamic_scanner=False` when evaluating exact per-session ticker parity; include `SPY`, `QQQ`, and `^VIX` strictly as market-regime/benchmark context.
+2. Always report a **before-vs-after A/B comparison** (baseline commit vs updated code) using identical bar data, DB configuration snapshot, model snapshot, and starting capital, alongside the actual paper session `trades` sum and ground-truth `equity_snapshots` delta — so it is unmistakable what improved or regressed.
+3. Never mutate live `data/alphadesk.db` or `data/bars_cache.db` during retests; run sequential/low-worker replays when other backtest processes are active on the machine.
+
+
