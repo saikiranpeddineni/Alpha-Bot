@@ -612,7 +612,31 @@ class OpeningRangeBreakout(Strategy):
                     vwap_val = float(last.get("vwap", close)) if pd.notna(last.get("vwap")) else None
 
                     if vwap_val is not None and vwap_val > 0:
-                        buffer_atr_mult = float(p.get("vwap_fade_buffer_atr", 0.25))
+                        # =============================================================================
+                        # [MODIFIED 2026-12-23]: Revert ORB VWAP-Fade Defaults to 0.15*ATR / p.get("vwap_fade_bars", 3)
+                        # ORIGINAL INTENT: Defaulted vwap_fade_buffer_atr=0.25 and vwap_fade_bars=max(3, p.get(..., 5))
+                        #   based on static bar replay.
+                        # REASON FOR CHANGE: Authoritative 10-session exact A/B replay (251 ticker-sessions)
+                        #   showed 25/36 directly matched VWAP-fade exits worsened (+$25.40 net; -$135 on 12-core)
+                        #   and contributed to 6a6f982 trailing baseline 4d1ca28 by -$859.00. Keep
+                        #   enable_vwap_fade_exit and vwap_fade_buffer_atr configurable while restoring
+                        #   baseline 0.15*ATR and uncapped p.get("vwap_fade_bars", 3) defaults.
+                        # SAFE ROLLBACK: Previous lines preserved below as comments.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # buffer_atr_mult = float(p.get("vwap_fade_buffer_atr", 0.25))
+                        # vwap_buffer = max(0.05, buffer_atr_mult * atr_val) if (atr_val and atr_val > 0) else 0.05
+                        # if ctx.position.qty > 0 and close < (vwap_val - vwap_buffer):
+                        #     self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                        # elif ctx.position.qty < 0 and close > (vwap_val + vwap_buffer):
+                        #     self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                        # else:
+                        #     self._vwap_fade_count[symbol] = 0
+                        #
+                        # fade_bars = max(3, int(p.get("vwap_fade_bars", 5)))
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        buffer_atr_mult = float(p.get("vwap_fade_buffer_atr", 0.15))
                         vwap_buffer = max(0.05, buffer_atr_mult * atr_val) if (atr_val and atr_val > 0) else 0.05
                         if ctx.position.qty > 0 and close < (vwap_val - vwap_buffer):
                             self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
@@ -621,7 +645,8 @@ class OpeningRangeBreakout(Strategy):
                         else:
                             self._vwap_fade_count[symbol] = 0
 
-                        fade_bars = max(3, int(p.get("vwap_fade_bars", 5)))
+                        fade_bars = int(p.get("vwap_fade_bars", 3))
+                        # =============================================================================
                         if self._vwap_fade_count.get(symbol, 0) >= fade_bars:
                             reason = "Momentum faded (Close < VWAP)" if ctx.position.qty > 0 else "Momentum faded (Close > VWAP)"
                             return Signal(

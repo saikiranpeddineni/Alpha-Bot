@@ -6,8 +6,8 @@ Covers:
 3. TradeRecord telemetry populates initial_risk_per_share, hold_bars, and UTC timestamps.
 4. BarCache.query() and BarCache.coverage() normalize mixed seconds/ms epochs.
 5. RiskManager applies min_stop_pct floor even when ATR is missing/zero (non-restrictive).
-6. ORB VWAP-fade respects opt-out flag, 0.25*ATR default buffer, and floor of 3 bars.
-7. ThesisDriftEvaluator exempts 'orb' from early invalidation while preserving gap_and_go & pullback_rearm.
+6. ORB VWAP-fade restores baseline defaults (0.15*ATR, configurable bars) while keeping opt-out & override flags.
+7. ThesisDriftEvaluator keeps early_invalidation_excluded_strategies=() by default and honors explicit exclusions.
 """
 
 from __future__ import annotations
@@ -270,37 +270,38 @@ def test_risk_manager_min_stop_pct_applies_without_atr(risk_config, open_clock) 
     assert decision.order.stop_loss <= 199.0  # widened to at least 0.5% ($1.00)
 
 
-def test_orb_vwap_fade_buffer_floor_and_opt_out() -> None:
+def test_orb_vwap_fade_baseline_defaults_and_opt_out() -> None:
     test_now = datetime(2026, 12, 22, 15, 0, tzinfo=UTC)
     mock_pos = SimpleNamespace(qty=100, avg_entry_price=100.0, strategy="orb")
     ctx = StrategyContext(position=mock_pos, equity=100000.0, regime=Regime.TREND_UP, now=test_now)
     idx = [test_now + timedelta(minutes=i) for i in range(20)]
-    # VWAP=100.0, ATR=2.0 -> default 0.25*ATR = $0.50 buffer -> close 99.60 is inside buffer
-    df_noise = pd.DataFrame(
+    # VWAP=100.0, ATR=2.0 -> baseline default 0.15*ATR = $0.30 buffer -> close 99.60 IS beyond buffer
+    df_beyond_baseline = pd.DataFrame(
         {"open": [100.0] * 20, "high": [100.5] * 20, "low": [99.5] * 20, "close": [99.60] * 20, "volume": [5000.0] * 20, "vwap": [100.0] * 20, "atr14": [2.0] * 20},
         index=idx,
     )
     strat = OpeningRangeBreakout()
-    strat.params["vwap_fade_bars"] = 2  # stale DB override must be floored at 3
-    assert strat.on_bar(ctx, "AAA", df_noise) is None
-    assert strat._vwap_fade_count.get("AAA", 0) == 0
+    strat.params["vwap_fade_bars"] = 2  # baseline honors explicit config value
+    assert strat.on_bar(ctx, "AAA", df_beyond_baseline) is None  # bar 1
+    sig2 = strat.on_bar(ctx, "AAA", df_beyond_baseline)  # bar 2 -> exits
+    assert sig2 is not None and sig2.action == SignalAction.EXIT
 
-    df_break = df_noise.copy()
-    df_break["close"] = 99.0  # clearly beyond 0.50 buffer
-    assert strat.on_bar(ctx, "AAA", df_break) is None  # bar 1
-    assert strat.on_bar(ctx, "AAA", df_break) is None  # bar 2 (stale 2 overridden to floor 3)
-    sig3 = strat.on_bar(ctx, "AAA", df_break)
-    assert sig3 is not None and sig3.action == SignalAction.EXIT
+    # Custom buffer override (0.25*ATR = $0.50) treats 99.60 as inside buffer
+    strat_wide = OpeningRangeBreakout()
+    strat_wide.params["vwap_fade_buffer_atr"] = 0.25
+    assert strat_wide.on_bar(ctx, "CCC", df_beyond_baseline) is None
+    assert strat_wide._vwap_fade_count.get("CCC", 0) == 0
 
     # Opt-out flag suppresses VWAP fade exit completely
+    df_break = df_beyond_baseline.copy()
+    df_break["close"] = 99.0
     strat2 = OpeningRangeBreakout()
     strat2.params["enable_vwap_fade_exit"] = False
     for _ in range(6):
         assert strat2.on_bar(ctx, "BBB", df_break) is None
 
 
-def test_thesis_drift_exempts_orb_preserves_other_strategies() -> None:
-    evaluator = ThesisDriftEvaluator(PISConfig())
+def test_thesis_drift_default_and_explicit_strategy_exclusion() -> None:
     now = datetime(2026, 12, 22, 15, 5, tzinfo=UTC)
 
     def _obs(strategy: str) -> PositionObservation:
@@ -322,11 +323,11 @@ def test_thesis_drift_exempts_orb_preserves_other_strategies() -> None:
             strategy=strategy,
         )
 
-    orb_drift = evaluator.evaluate(_obs("orb"), trough_r=-0.70, stagnation_bars=2, peak_r=0.0, history_len=3)
-    assert orb_drift.early_invalidation_detected is False
+    default_eval = ThesisDriftEvaluator(PISConfig())
+    assert PISConfig().early_invalidation_excluded_strategies == ()
+    assert default_eval.evaluate(_obs("orb"), trough_r=-0.70, stagnation_bars=2, peak_r=0.0, history_len=3).early_invalidation_detected is True
+    assert default_eval.evaluate(_obs("gap_and_go"), trough_r=-0.70, stagnation_bars=2, peak_r=0.0, history_len=3).early_invalidation_detected is True
 
-    gng_drift = evaluator.evaluate(_obs("gap_and_go"), trough_r=-0.70, stagnation_bars=2, peak_r=0.0, history_len=3)
-    assert gng_drift.early_invalidation_detected is True
-
-    pb_drift = evaluator.evaluate(_obs("pullback_rearm"), trough_r=-0.70, stagnation_bars=2, peak_r=0.0, history_len=3)
-    assert pb_drift.early_invalidation_detected is True
+    opt_out_eval = ThesisDriftEvaluator(PISConfig(early_invalidation_excluded_strategies=("orb",)))
+    assert opt_out_eval.evaluate(_obs("orb"), trough_r=-0.70, stagnation_bars=2, peak_r=0.0, history_len=3).early_invalidation_detected is False
+    assert opt_out_eval.evaluate(_obs("pullback_rearm"), trough_r=-0.70, stagnation_bars=2, peak_r=0.0, history_len=3).early_invalidation_detected is True

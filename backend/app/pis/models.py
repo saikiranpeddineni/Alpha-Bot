@@ -549,7 +549,22 @@ class PISConfig:
     # # (no per-strategy exclusion field existed)
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    early_invalidation_excluded_strategies: tuple[str, ...] = ("orb",)
+    # =============================================================================
+    # [MODIFIED 2026-12-23]: Revert Default early_invalidation_excluded_strategies to ()
+    # ORIGINAL INTENT: Defaulted to ("orb",) after static bar replay suggested early
+    #   invalidation cost orb -$1,284.38 vs hold-to-SL/EOD.
+    # REASON FOR CHANGE: Authoritative 10-session exact A/B replay (251 ticker-sessions,
+    #   4d1ca28 vs 6a6f982) dropped -$859.00 (+$3,844.14 -> +$2,985.14, PF 1.143 -> 1.107)
+    #   and the 12-core-symbol replay dropped -$385.18 (+$281.48 -> -$103.70). Keep the
+    #   field configurable while restoring baseline () default.
+    # SAFE ROLLBACK: Restore ("orb",) preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # early_invalidation_excluded_strategies: tuple[str, ...] = ("orb",)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    early_invalidation_excluded_strategies: tuple[str, ...] = ()
+    # =============================================================================
     # =============================================================================
     enable_trade_reasoning_narrative: bool = True
     # =============================================================================
