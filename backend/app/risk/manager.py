@@ -1436,27 +1436,63 @@ class RiskManager:
 
         # [NEW CODE]:
 
+        # =============================================================================
+        # [MODIFIED 2026-12-23]: Apply min_stop_pct Floor Even When ATR Is Missing/Zero
+        # ORIGINAL INTENT: Combined ATR noise floor (min_stop_mult * atr) and percentage floor
+        #   (price * min_floor_frac) inside `if atr is not None and atr > 0:`.
+        # REASON FOR CHANGE: 28/393 intraday Dec 07-22 trades carried stops tighter than 0.45%
+        #   (min 0.13%) despite min_stop_pct=0.5, inflating noise stop-outs and slippage (e.g. NVD
+        #   -2.00R). Apply price * min_floor_frac unconditionally (non-restrictive: widens stop,
+        #   never rejects an entry).
+        # SAFE ROLLBACK: The original block is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # stop_distance = abs(price - stop_loss)
+        #
+        # if atr is not None and atr > 0:
+        #
+        #     min_stop_pct_raw = getattr(cfg, "min_stop_pct", 0.0)
+        #
+        #     min_stop_pct_val = float(min_stop_pct_raw) if (isinstance(min_stop_pct_raw, (int, float)) and not hasattr(min_stop_pct_raw, "_mock_return_value")) else 0.0
+        #
+        #     min_floor_frac = (min_stop_pct_val / 100.0) if min_stop_pct_val > 0 else 0.0045
+        #
+        #     min_stop_mult_raw = getattr(cfg, "min_stop_floor_atr_mult", 0.60)
+        #
+        #     min_stop_mult = float(min_stop_mult_raw) if (isinstance(min_stop_mult_raw, (int, float)) and not hasattr(min_stop_mult_raw, "_mock_return_value")) else 0.60
+        #
+        #     min_noise = max(min_stop_mult * atr, price * min_floor_frac, 0.01)
+        #
+        #     if stop_distance < min_noise:
+        #
+        #         stop_distance = min_noise
+        #
+        #         stop_loss = round(price - stop_distance, 4) if signal.action == SignalAction.ENTER_LONG else round(price + stop_distance, 4)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         stop_distance = abs(price - stop_loss)
 
+        min_stop_pct_raw = getattr(cfg, "min_stop_pct", 0.0)
+        min_stop_pct_val = (
+            float(min_stop_pct_raw)
+            if (isinstance(min_stop_pct_raw, (int, float)) and not hasattr(min_stop_pct_raw, "_mock_return_value"))
+            else 0.0
+        )
+        min_floor_frac = (min_stop_pct_val / 100.0) if min_stop_pct_val > 0 else 0.0045
+        atr_floor = 0.0
         if atr is not None and atr > 0:
-
-            min_stop_pct_raw = getattr(cfg, "min_stop_pct", 0.0)
-
-            min_stop_pct_val = float(min_stop_pct_raw) if (isinstance(min_stop_pct_raw, (int, float)) and not hasattr(min_stop_pct_raw, "_mock_return_value")) else 0.0
-
-            min_floor_frac = (min_stop_pct_val / 100.0) if min_stop_pct_val > 0 else 0.0045
-
             min_stop_mult_raw = getattr(cfg, "min_stop_floor_atr_mult", 0.60)
-
-            min_stop_mult = float(min_stop_mult_raw) if (isinstance(min_stop_mult_raw, (int, float)) and not hasattr(min_stop_mult_raw, "_mock_return_value")) else 0.60
-
-            min_noise = max(min_stop_mult * atr, price * min_floor_frac, 0.01)
-
-            if stop_distance < min_noise:
-
-                stop_distance = min_noise
-
-                stop_loss = round(price - stop_distance, 4) if signal.action == SignalAction.ENTER_LONG else round(price + stop_distance, 4)
+            min_stop_mult = (
+                float(min_stop_mult_raw)
+                if (isinstance(min_stop_mult_raw, (int, float)) and not hasattr(min_stop_mult_raw, "_mock_return_value"))
+                else 0.60
+            )
+            atr_floor = min_stop_mult * atr
+        min_noise = max(atr_floor, price * min_floor_frac, 0.01)
+        if stop_distance < min_noise:
+            stop_distance = min_noise
+            stop_loss = round(price - stop_distance, 4) if signal.action == SignalAction.ENTER_LONG else round(price + stop_distance, 4)
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-25]: Unchoked Session-Range Stop Floor (min_stop_range_pct)

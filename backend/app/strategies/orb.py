@@ -570,28 +570,69 @@ class OpeningRangeBreakout(Strategy):
                 #         )
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                vwap_val = float(last.get("vwap", close)) if pd.notna(last.get("vwap")) else None
+                # =============================================================================
+                # [MODIFIED 2026-12-23]: Relax ORB VWAP Fade Noise Exits & Honor Opt-Out Flag
+                # ORIGINAL INTENT: Used fixed 0.15*ATR buffer and default vwap_fade_bars=3
+                #   (while live DB app_settings still overrode vwap_fade_bars=2), exiting
+                #   non-runner ORB positions on routine VWAP retests.
+                # REASON FOR CHANGE: Nov 02 - Dec 22 1-min replay across all 69 ORB "Momentum
+                #   faded" exits proved they cost -$1,156.12 vs hold-to-SL/EOD (-$1,160.93 vs
+                #   SL/2R), killing 15 trades that later hit +1R and 9 that hit +2R.
+                #   Add enable_vwap_fade_exit flag, configurable vwap_fade_buffer_atr (default
+                #   0.25), and raise default vwap_fade_bars to 5 (floor 3 so stale DB=2 cannot
+                #   re-introduce 2-bar whipsaws while preserving explicit 3-bar test contract).
+                # SAFE ROLLBACK: The original code is preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # vwap_val = float(last.get("vwap", close)) if pd.notna(last.get("vwap")) else None
+                #
+                # if vwap_val is not None and vwap_val > 0:
+                #     vwap_buffer = max(0.05, 0.15 * atr_val) if (atr_val and atr_val > 0) else 0.05
+                #     if ctx.position.qty > 0 and close < (vwap_val - vwap_buffer):
+                #         self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                #     elif ctx.position.qty < 0 and close > (vwap_val + vwap_buffer):
+                #         self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                #     else:
+                #         self._vwap_fade_count[symbol] = 0
+                #
+                #     fade_bars = int(p.get("vwap_fade_bars", 3))
+                #     if self._vwap_fade_count.get(symbol, 0) >= fade_bars:
+                #         reason = "Momentum faded (Close < VWAP)" if ctx.position.qty > 0 else "Momentum faded (Close > VWAP)"
+                #         return Signal(
+                #             symbol=symbol,
+                #             action=SignalAction.EXIT,
+                #             confidence=1.0,
+                #             strategy=self.name,
+                #             reason=reason,
+                #             price=close,
+                #         )
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                if bool(p.get("enable_vwap_fade_exit", True)):
+                    vwap_val = float(last.get("vwap", close)) if pd.notna(last.get("vwap")) else None
 
-                if vwap_val is not None and vwap_val > 0:
-                    vwap_buffer = max(0.05, 0.15 * atr_val) if (atr_val and atr_val > 0) else 0.05
-                    if ctx.position.qty > 0 and close < (vwap_val - vwap_buffer):
-                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
-                    elif ctx.position.qty < 0 and close > (vwap_val + vwap_buffer):
-                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
-                    else:
-                        self._vwap_fade_count[symbol] = 0
+                    if vwap_val is not None and vwap_val > 0:
+                        buffer_atr_mult = float(p.get("vwap_fade_buffer_atr", 0.25))
+                        vwap_buffer = max(0.05, buffer_atr_mult * atr_val) if (atr_val and atr_val > 0) else 0.05
+                        if ctx.position.qty > 0 and close < (vwap_val - vwap_buffer):
+                            self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                        elif ctx.position.qty < 0 and close > (vwap_val + vwap_buffer):
+                            self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                        else:
+                            self._vwap_fade_count[symbol] = 0
 
-                    fade_bars = int(p.get("vwap_fade_bars", 3))
-                    if self._vwap_fade_count.get(symbol, 0) >= fade_bars:
-                        reason = "Momentum faded (Close < VWAP)" if ctx.position.qty > 0 else "Momentum faded (Close > VWAP)"
-                        return Signal(
-                            symbol=symbol,
-                            action=SignalAction.EXIT,
-                            confidence=1.0,
-                            strategy=self.name,
-                            reason=reason,
-                            price=close,
-                        )
+                        fade_bars = max(3, int(p.get("vwap_fade_bars", 5)))
+                        if self._vwap_fade_count.get(symbol, 0) >= fade_bars:
+                            reason = "Momentum faded (Close < VWAP)" if ctx.position.qty > 0 else "Momentum faded (Close > VWAP)"
+                            return Signal(
+                                symbol=symbol,
+                                action=SignalAction.EXIT,
+                                confidence=1.0,
+                                strategy=self.name,
+                                reason=reason,
+                                price=close,
+                            )
+                # =============================================================================
                 # =============================================================================
 
             return None

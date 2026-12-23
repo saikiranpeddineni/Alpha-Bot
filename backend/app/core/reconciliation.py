@@ -265,14 +265,105 @@ class TradingEngineReconciliationMixin:
 
             from app.portfolio.tracker import _OpenLot
 
-            self.portfolio._lots[p.symbol] = _OpenLot(
-                qty=p.qty,
-                avg_price=p.avg_entry_price,
-                entry_ts=opened_at,
-                strategy=strat,
-                stop_loss=stop_loss,
-                initial_risk_per_share=initial_risk,
+            # =============================================================================
+            # [MODIFIED 2026-12-23]: Preserve Partial-Exit Accumulators & Immutable R Across Lot Resync
+            # ORIGINAL INTENT: Reconstructed a brand-new _OpenLot whenever broker qty or avg_price
+            #   diverged from existing_lot (e.g. partial fill timing race or split resync).
+            # REASON FOR CHANGE: On 2026-12-22 AVGO (14:35:57-14:36:04 UTC), resyncing lot qty
+            #   51 -> 33 -> 15 -> 33 wiped closing_qty=18, closing_notional, realized_pnl_accum=-216.03,
+            #   initial_stop_loss, and initial_risk_dollars, permanently dropping the 18-sh partial exit
+            #   from the trades table and losing stop attribution (unspecified_exit:bb_squeeze).
+            #   Same-direction resyncs must preserve realized accumulators and original R geometry.
+            # SAFE ROLLBACK: The original code is preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self.portfolio._lots[p.symbol] = _OpenLot(
+            #     qty=p.qty,
+            #     avg_price=p.avg_entry_price,
+            #     entry_ts=opened_at,
+            #     strategy=strat,
+            #     stop_loss=stop_loss,
+            #     initial_risk_per_share=initial_risk,
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            same_direction_existing = (
+                existing_lot is not None
+                and float(getattr(existing_lot, "qty", 0.0) or 0.0) * float(p.qty) > 0.0
             )
+            if same_direction_existing:
+                prev_strat = str(getattr(existing_lot, "strategy", "") or "").strip()
+                use_strat = (
+                    prev_strat
+                    if prev_strat and prev_strat.lower() not in {"manual", "reconciled", "alpaca", "unknown"}
+                    else strat
+                )
+                prev_entry_ts = getattr(existing_lot, "entry_ts", None) or opened_at
+                prev_stop = getattr(existing_lot, "stop_loss", None)
+                use_stop = prev_stop if (isinstance(prev_stop, (int, float)) and prev_stop > 0) else stop_loss
+                prev_init_stop = getattr(existing_lot, "initial_stop_loss", None)
+                use_init_stop = (
+                    prev_init_stop
+                    if (isinstance(prev_init_stop, (int, float)) and prev_init_stop > 0)
+                    else (stop_loss if (isinstance(stop_loss, (int, float)) and stop_loss > 0) else None)
+                )
+                prev_init_rps = getattr(existing_lot, "initial_risk_per_share", None)
+                use_init_rps = (
+                    prev_init_rps
+                    if (isinstance(prev_init_rps, (int, float)) and prev_init_rps > 0)
+                    else initial_risk
+                )
+                prev_init_rd = float(getattr(existing_lot, "initial_risk_dollars", 0.0) or 0.0)
+                use_init_rd = (
+                    prev_init_rd
+                    if prev_init_rd > 0.0
+                    else (abs(float(p.qty)) * float(use_init_rps) if (use_init_rps and use_init_rps > 0) else 0.0)
+                )
+                preserved_closing_qty = float(getattr(existing_lot, "closing_qty", 0.0) or 0.0)
+                preserved_closing_notional = float(getattr(existing_lot, "closing_notional", 0.0) or 0.0)
+                preserved_pnl_accum = float(getattr(existing_lot, "realized_pnl_accum", 0.0) or 0.0)
+                preserved_comm_basis = float(getattr(existing_lot, "commission_basis", 0.0) or 0.0)
+                if preserved_closing_qty > 0.0 or abs(preserved_pnl_accum) > 1e-6:
+                    applog.warning(
+                        "engine.reconciliation",
+                        f"{p.symbol}: preserved partial-exit state across lot resync "
+                        f"(qty {existing_lot.qty} -> {p.qty}, closing_qty={preserved_closing_qty:g}, "
+                        f"realized_pnl_accum=${preserved_pnl_accum:+.2f})",
+                    )
+                p.strategy = use_strat
+                self.portfolio._lots[p.symbol] = _OpenLot(
+                    qty=p.qty,
+                    avg_price=p.avg_entry_price,
+                    entry_ts=prev_entry_ts,
+                    strategy=use_strat,
+                    stop_loss=use_stop,
+                    initial_stop_loss=use_init_stop,
+                    initial_risk_per_share=use_init_rps,
+                    initial_risk_dollars=use_init_rd,
+                    commission_basis=preserved_comm_basis,
+                    closing_qty=preserved_closing_qty,
+                    closing_notional=preserved_closing_notional,
+                    realized_pnl_accum=preserved_pnl_accum,
+                )
+                strat = use_strat
+                stop_loss = use_stop
+            else:
+                new_init_rd = (
+                    abs(float(p.qty)) * float(initial_risk)
+                    if (isinstance(initial_risk, (int, float)) and initial_risk > 0)
+                    else 0.0
+                )
+                self.portfolio._lots[p.symbol] = _OpenLot(
+                    qty=p.qty,
+                    avg_price=p.avg_entry_price,
+                    entry_ts=opened_at,
+                    strategy=strat,
+                    stop_loss=stop_loss,
+                    initial_stop_loss=stop_loss if (isinstance(stop_loss, (int, float)) and stop_loss > 0) else None,
+                    initial_risk_per_share=initial_risk,
+                    initial_risk_dollars=new_init_rd,
+                )
+            # =============================================================================
             applog.info(
                 "engine",
                 f"Reconstructed portfolio lot for {p.symbol}: qty={p.qty}, "

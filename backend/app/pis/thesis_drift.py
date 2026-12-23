@@ -55,7 +55,27 @@ class ThesisDriftEvaluator:
         # Cuts trades that show sustained structural failure and heavy adverse excursion (<= -0.55R)
         # with zero upside traction within the initial entry window, preserving capital before full -1.0R stop.
         early_invalidation = False
-        if getattr(self.config, "enable_early_invalidation", True):
+        # =============================================================================
+        # [MODIFIED 2026-12-23]: Skip Early Invalidation for Excluded Strategies (ORB)
+        # ORIGINAL INTENT: Evaluated early_invalidation for every strategy whenever
+        #   enable_early_invalidation was True.
+        # REASON FOR CHANGE: Per-strategy Nov 02 - Dec 22 1-min replay showed early
+        #   invalidation helped gap_and_go (+$217.73) and pullback_rearm (+$160.26) but
+        #   cost orb -$1,284.38 vs SL/EOD (-$1,698.38 vs SL/2R). Hard stop-loss and
+        #   Two-Tier Protection remain unchanged.
+        # SAFE ROLLBACK: The original line is preserved below as a comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if getattr(self.config, "enable_early_invalidation", True):
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        _obs_strat = str(getattr(obs, "strategy", "") or "").strip().lower()
+        _excluded_early = {
+            str(s).strip().lower()
+            for s in (getattr(self.config, "early_invalidation_excluded_strategies", ()) or ())
+        }
+        if getattr(self.config, "enable_early_invalidation", True) and _obs_strat not in _excluded_early:
+        # =============================================================================
             # --- NEW IMPLEMENTATION ---
             # Require at least min_early_bars (default 2 completed observation bars)
             # before evaluating early thesis invalidation. This prevents instant 0-second

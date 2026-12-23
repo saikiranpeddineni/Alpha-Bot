@@ -535,6 +535,22 @@ class PISConfig:
     # window prevents a single noisy candle from becoming a panic exit.
     early_invalidation_confirmation_bars: int = 2
     early_invalidation_r_threshold: float = -0.55
+    # =============================================================================
+    # [MODIFIED 2026-12-23]: Strategy-Scoped Early Invalidation Exclusion (ORB)
+    # ORIGINAL INTENT: Applied early_invalidation uniformly across all strategies.
+    # REASON FOR CHANGE: Nov 02 - Dec 22 1-min counterfactual replay (165/165 matched) showed
+    #   early invalidation helped gap_and_go (+$217.73) and pullback_rearm (+$160.26), but
+    #   cost orb -$1,284.38 vs hold-to-SL/EOD (-$1,698.38 vs SL/2R) by shaking out routine
+    #   opening-range retests. Exempting orb lets winners breathe while broker stops and
+    #   Two-Tier Protection (-$300/-$500) stay 100% active.
+    # SAFE ROLLBACK: Set early_invalidation_excluded_strategies=() to restore prior behavior.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # # (no per-strategy exclusion field existed)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    early_invalidation_excluded_strategies: tuple[str, ...] = ("orb",)
+    # =============================================================================
     enable_trade_reasoning_narrative: bool = True
     # =============================================================================
     # [MODIFIED 2026-11-24]: Two-Tier Protection Architecture Parameters

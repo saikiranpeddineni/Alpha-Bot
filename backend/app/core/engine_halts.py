@@ -172,6 +172,47 @@ class TradingEngineHaltsMixin:
             if self.last_error.startswith("CRITICAL EOD liquidation unresolved"):
                 self.last_error = ""
             applog.info("engine", "End-of-day liquidation authoritatively complete")
+            # =============================================================================
+            # [MODIFIED 2026-12-23]: Observe-Only EOD P&L Reconciliation Drift Check
+            # ORIGINAL INTENT: Logged EOD completion without verifying agreement between
+            #   broker equity delta, portfolio.day_realized_pnl, and recorded trades rows.
+            # REASON FOR CHANGE: Forensic audit found -$8,866.71 drift between ground-truth
+            #   equity delta and trades table sum over 20 sessions (Nov 17 - Dec 22) went
+            #   undetected. Emit a WARNING log whenever drift exceeds $25 without halting
+            #   or restricting trading.
+            # SAFE ROLLBACK: Remove the try/except telemetry block below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # # (no EOD P&L drift check existed)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            try:
+                pf = getattr(self, "portfolio", None)
+                if pf is not None:
+                    day_realized = float(getattr(pf, "day_realized_pnl", 0.0) or 0.0)
+                    start_eq = getattr(pf, "session_start_equity", None)
+                    acct_end = await self.broker.account()
+                    end_eq = float(getattr(acct_end, "equity", 0.0) or 0.0) if acct_end is not None else 0.0
+                    eq_delta = (end_eq - float(start_eq)) if (start_eq is not None and float(start_eq) > 0 and end_eq > 0) else None
+                    trades_list = getattr(pf, "trades", None) or []
+                    session_trades_sum = sum(
+                        float(t.pnl) for t in trades_list
+                        if getattr(t, "exit_at", None) is not None and t.exit_at.date() == session
+                    )
+                    drift_vs_trades = day_realized - session_trades_sum
+                    drift_vs_equity = (eq_delta - day_realized) if eq_delta is not None else 0.0
+                    if abs(drift_vs_trades) > 25.0 or (eq_delta is not None and abs(drift_vs_equity) > 25.0):
+                        applog.warning(
+                            "engine.reconciliation",
+                            f"EOD_PNL_DRIFT ({session}): equity_delta="
+                            f"{f'${eq_delta:+.2f}' if eq_delta is not None else 'n/a'}, "
+                            f"day_realized=${day_realized:+.2f}, session_trades=${session_trades_sum:+.2f}, "
+                            f"drift_realized_vs_trades=${drift_vs_trades:+.2f}, "
+                            f"drift_equity_vs_realized=${drift_vs_equity:+.2f}",
+                        )
+            except Exception as drift_exc:  # noqa: BLE001
+                applog.debug("engine.reconciliation", f"EOD P&L drift check skipped: {drift_exc}")
+            # =============================================================================
             # Explicitly clear out all PIS memory states for the next session
             if hasattr(self, "pis_adapter") and self.pis_adapter and hasattr(self.pis_adapter, "service"):
                 self.pis_adapter.service.close_all()

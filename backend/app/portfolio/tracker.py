@@ -505,8 +505,55 @@ class PortfolioTracker:
         # trade = TradeRecord(symbol=symbol, side="long" if original_direction > 0 else "short", qty=lot.closing_qty, entry_price=round(lot.avg_price, 4), exit_price=round(avg_exit, 4), entry_at=lot.entry_ts, exit_at=fill.ts, pnl=round(pnl, 2), pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0, r_multiple=r_multiple, candidate_id=getattr(fill, "client_order_id", getattr(fill, "order_id", None)), initial_stop=round(lot.initial_stop_loss, 4) if lot.initial_stop_loss is not None else None, initial_risk=round(init_risk, 4) if init_risk is not None else None, strategy=lot.strategy, exit_reason=resolved_exit_reason, mfe=round(mfe_val, 4), mae=round(mae_val, 4), mfe_pct=round(mfe_pct, 4), mae_pct=round(mae_pct, 4), capture_efficiency=round(winner_cap, 4))
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-12-23]: Populate Missing TradeRecord Telemetry Fields
+        # ORIGINAL INTENT: Populated initial_risk and peak_r, leaving initial_risk_per_share,
+        #   hold_bars, entry_fill_timestamp_utc, exit_fill_timestamp_utc, signal_timestamp_utc,
+        #   and decision_bar_timestamp_utc NULL/0 on all 395/395 Dec 07-22 trades.
+        # REASON FOR CHANGE: Restore latency, hold-duration, and risk-geometry forensics with
+        #   zero change to P&L, R-multiple, sizing, or execution behavior.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # peak_r_val = round(mfe_r, 4) if (init_risk and init_risk > 0) else None
+        # trade = TradeRecord(symbol=symbol, side="long" if original_direction > 0 else "short", qty=lot.closing_qty, entry_price=round(lot.avg_price, 4), exit_price=round(avg_exit, 4), entry_at=lot.entry_ts, exit_at=fill.ts, pnl=round(pnl, 2), pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0, r_multiple=r_multiple, peak_r=peak_r_val, candidate_id=getattr(fill, "client_order_id", getattr(fill, "order_id", None)), initial_stop=round(lot.initial_stop_loss, 4) if lot.initial_stop_loss is not None else None, initial_risk=round(init_risk, 4) if init_risk is not None else None, strategy=lot.strategy, exit_reason=resolved_exit_reason, mfe=round(mfe_val, 4), mae=round(mae_val, 4), mfe_pct=round(mfe_pct, 4), mae_pct=round(mae_pct, 4), capture_efficiency=round(winner_cap, 4))
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         peak_r_val = round(mfe_r, 4) if (init_risk and init_risk > 0) else None
-        trade = TradeRecord(symbol=symbol, side="long" if original_direction > 0 else "short", qty=lot.closing_qty, entry_price=round(lot.avg_price, 4), exit_price=round(avg_exit, 4), entry_at=lot.entry_ts, exit_at=fill.ts, pnl=round(pnl, 2), pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0, r_multiple=r_multiple, peak_r=peak_r_val, candidate_id=getattr(fill, "client_order_id", getattr(fill, "order_id", None)), initial_stop=round(lot.initial_stop_loss, 4) if lot.initial_stop_loss is not None else None, initial_risk=round(init_risk, 4) if init_risk is not None else None, strategy=lot.strategy, exit_reason=resolved_exit_reason, mfe=round(mfe_val, 4), mae=round(mae_val, 4), mfe_pct=round(mfe_pct, 4), mae_pct=round(mae_pct, 4), capture_efficiency=round(winner_cap, 4))
+        _entry_utc = lot.entry_ts if lot.entry_ts.tzinfo is not None else lot.entry_ts.replace(tzinfo=UTC)
+        _exit_utc = fill.ts if fill.ts.tzinfo is not None else fill.ts.replace(tzinfo=UTC)
+        hold_bars_val = max(0, int((_exit_utc - _entry_utc).total_seconds() // 60))
+        init_risk_rounded = round(init_risk, 4) if init_risk is not None else None
+        trade = TradeRecord(
+            symbol=symbol,
+            side="long" if original_direction > 0 else "short",
+            qty=lot.closing_qty,
+            entry_price=round(lot.avg_price, 4),
+            exit_price=round(avg_exit, 4),
+            entry_at=lot.entry_ts,
+            exit_at=fill.ts,
+            pnl=round(pnl, 2),
+            pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0,
+            r_multiple=r_multiple,
+            initial_risk_per_share=init_risk_rounded,
+            peak_r=peak_r_val,
+            candidate_id=getattr(fill, "client_order_id", getattr(fill, "order_id", None)),
+            initial_stop=round(lot.initial_stop_loss, 4) if lot.initial_stop_loss is not None else None,
+            initial_risk=init_risk_rounded,
+            strategy=lot.strategy,
+            exit_reason=resolved_exit_reason,
+            signal_timestamp_utc=getattr(fill, "signal_timestamp_utc", None),
+            decision_bar_timestamp_utc=getattr(fill, "decision_bar_timestamp_utc", None),
+            entry_fill_timestamp_utc=lot.entry_ts,
+            exit_fill_timestamp_utc=fill.ts,
+            mfe=round(mfe_val, 4),
+            mae=round(mae_val, 4),
+            mfe_pct=round(mfe_pct, 4),
+            mae_pct=round(mae_pct, 4),
+            capture_efficiency=round(winner_cap, 4),
+            hold_bars=hold_bars_val,
+        )
+        # =============================================================================
         # =============================================================================
         # =============================================================================
         del self._lots[symbol]

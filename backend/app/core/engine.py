@@ -6562,6 +6562,80 @@ class TradingEngine(
 
                 any_fresh = any(symbols_fresh.values())
 
+                # =============================================================================
+                # [MODIFIED 2026-12-23]: Rate-Limited Auto-Warmup for Stale Anchor Feeds (SPY/QQQ)
+                # ORIGINAL INTENT: When health_symbols (SPY/QQQ/watchlist[0]) all looked stale
+                #   post-open grace, Monitor 2 immediately latched allow_new_entries=False without
+                #   attempting to refresh stale prior-session anchor bars.
+                # REASON FOR CHANGE: app.log recorded 1,948 stale-data warnings (e.g. SPY age=62664s
+                #   current_session=False at 09:35:24 ET on 2026-12-22), needlessly blocking entries
+                #   and leaving regime/RS anchors stale. Trigger a 120s-throttled warmup of stale
+                #   anchor symbols and re-check freshness before blocking new entries.
+                # SAFE ROLLBACK: The original block is preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if not any_fresh:
+                #
+                #     diagnostics["market_data_fresh"] = False
+                #
+                #     if self.mode != "demo" and type(self.clock).__name__ != "ReplayClock":
+                #
+                #         self.allow_new_entries = False
+                #
+                #         applog.warning(
+                #
+                #             "engine.heartbeat",
+                #
+                #             f"Market data stale (now_et={now_et.strftime('%H:%M:%S')}, "
+                #
+                #             f"grace={is_open_grace}): {', '.join(symbols_info)} — BLOCK_NEW_ENTRIES",
+                #
+                #         )
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                if (
+                    not any_fresh
+                    and not is_open_grace
+                    and self.mode != "demo"
+                    and type(self.clock).__name__ != "ReplayClock"
+                    and callable(getattr(self.data, "warmup", None))
+                ):
+                    stale_anchors = [s for s in ("SPY", "QQQ") if s in symbols_fresh and not symbols_fresh[s]]
+                    last_refresh = getattr(self, "_last_stale_anchor_refresh_at", None)
+                    cooldown_ok = last_refresh is None or (now - last_refresh).total_seconds() >= 120.0
+                    if stale_anchors and cooldown_ok:
+                        self._last_stale_anchor_refresh_at = now
+                        try:
+                            await self.data.warmup(stale_anchors)
+                            applog.info(
+                                "engine.heartbeat",
+                                f"Auto-refreshed stale anchor feed(s): {stale_anchors}",
+                            )
+                            for sym in stale_anchors:
+                                df_retry = self.data.frame(sym, "1Min", limit=1)
+                                if df_retry is not None and not df_retry.empty:
+                                    lbt = df_retry.index[-1]
+                                    if isinstance(lbt, str):
+                                        lbt = datetime.fromisoformat(lbt)
+                                    if lbt.tzinfo is None and now.tzinfo is not None:
+                                        lbt = lbt.replace(tzinfo=now.tzinfo)
+                                    b_et = lbt.astimezone(ZoneInfo("America/New_York"))
+                                    b_age = (now - lbt).total_seconds()
+                                    in_sess = (
+                                        b_et.date() == now_et.date()
+                                        and (b_et.hour * 60 + b_et.minute) >= market_open_minutes
+                                    )
+                                    symbols_fresh[sym] = bool(in_sess and b_age <= 600)
+                                    symbols_info.append(
+                                        f"{sym}(recheck): age={b_age:.0f}s current_session={in_sess} fresh={symbols_fresh[sym]}"
+                                    )
+                            any_fresh = any(symbols_fresh.values())
+                        except Exception as warm_exc:  # noqa: BLE001
+                            applog.warning(
+                                "engine.heartbeat",
+                                f"Stale anchor warmup failed for {stale_anchors}: {warm_exc}",
+                            )
+
                 if not any_fresh:
 
                     diagnostics["market_data_fresh"] = False
@@ -6579,6 +6653,7 @@ class TradingEngine(
                             f"grace={is_open_grace}): {', '.join(symbols_info)} — BLOCK_NEW_ENTRIES",
 
                         )
+                # =============================================================================
 
 
 
